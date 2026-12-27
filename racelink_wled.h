@@ -11,6 +11,7 @@
 #endif
 #include "racelink_headless.h"
 #include "racelink_indicators.h"
+#include "racelink_track_fx.h"
 //#include "racelink_proto.h"
 
 // ===================== RaceLink / RadioLib =====================
@@ -665,6 +666,10 @@ private:
   // the overlay without restoring — the new command brings its own visual.
   RaceLinkIndicators::IndicatorState indicator;
 
+  // Soft overlay in a pilot's colour during a race (OPC_SEAT_COLORS,
+  // OPC_TRACK_FX). An active indicator hides it.
+  RaceLinkTrackFx::Player trackFx;
+
   // Discovery reply target
   uint8_t targetForReplyLast3[3] = {0};
   uint8_t startupIdentifyStage = 0;
@@ -895,6 +900,9 @@ private:
   // at preemption sites where a new visual is about to overwrite the
   // segment anyway — restoring first would be a wasted segment write.
   void cancelIndicator();
+
+  // Paint the running track effect over the main segment.
+  void drawTrackFx();
 
   // Radio helpers
   bool radioInit();

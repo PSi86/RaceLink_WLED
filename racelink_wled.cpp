@@ -295,6 +295,7 @@ void UsermodRaceLink::loop() {
   serviceHeadlessReassign(nowMs);
   serviceSceneRebroadcast(nowMs);
   serviceIndicator(nowMs);
+  trackFx.active(nowMs);  // notes the end of a tint also while nothing is drawn
 
   // The bus rebuild requested by applySeededLedConfig() happens in WLED's
   // loop *after* it has called UsermodManager::loop() (wled.cpp: usermods
@@ -405,6 +406,20 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
     snprintf(my3, sizeof(my3), "%02X:%02X:%02X", rl.myLast3[0], rl.myLast3[1], rl.myLast3[2]);
     JsonArray row = user.createNestedArray(F("RaceLink MyID (3B)"));
     row.add(my3);
+  }
+
+  // Track effects: which seat colours this node knows and how often it played.
+  {
+    char line[48];
+    const unsigned long played = (unsigned long)trackFx.played();
+    if (trackFx.colors.knownCount() == 0) {
+      snprintf(line, sizeof(line), "no seat colours, %lu played", played);
+    } else {
+      snprintf(line, sizeof(line), "%u seat colours (table %u), %lu played",
+               (unsigned)trackFx.colors.knownCount(), (unsigned)trackFx.colors.number(), played);
+    }
+    JsonArray row = user.createNestedArray(F("RaceLink Track FX"));
+    row.add(line);
   }
 
   // RX counters
@@ -2393,6 +2408,23 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
                      (unsigned)p.type, (unsigned)p.durationSec);
     } break;
 
+    case OPC_SEAT_COLORS: { // Pilots' colour table (variable-length body)
+      if (!trackFx.colors.apply(buf + sizeof(Header7), bodyLen)) break;
+      acted = true;
+      DEBUG_PRINTF_P(PSTR("[RaceLink] SEAT_COLORS -> table=%u, %u colours known\n"),
+                     (unsigned)trackFx.colors.number(), (unsigned)trackFx.colors.knownCount());
+    } break;
+
+    case OPC_TRACK_FX: { // Soft overlay on a range of groups (7B body)
+      P_TrackFx p{};
+      if (!parseBody(buf, (uint8_t)len, p)) break;
+      if (!trackFx.onTrackFx(p, current.groupId, millis())) break;
+      acted = true;
+      DEBUG_PRINTF_P(PSTR("[RaceLink] TRACK_FX -> seat=%u tag=%u groups=%u..%u level=%u\n"),
+                     (unsigned)(p.seat & 0x0F), (unsigned)p.tag,
+                     (unsigned)p.fromGroup, (unsigned)p.toGroup, (unsigned)p.level);
+    } break;
+
     case OPC_RF_CONFIG: { // Write LoRa PHY config (12 B P_RfConfig)
 #if defined(RACELINK_ETH)
       // No LoRa PHY on Ethernet builds — reject (unicast) so the node never
@@ -2676,8 +2708,10 @@ void UsermodRaceLink::sendRfConfigReplyTo(const uint8_t destLast3[3]) {
 // per-device phase offset onto strip.timebase.
 void UsermodRaceLink::handlePreset(const RaceLinkProto::P_Preset& p) {
   haveControl = true;
-  // PRESET is a new authoritative state — preempt any running indicator.
+  // PRESET is a new authoritative state — preempt any running indicator
+  // and let a track effect fade out.
   cancelIndicator();
+  trackFx.release(millis());
 
   applyPreset(p.presetId, CALL_MODE_NO_NOTIFY);
   bri = p.brightness;
@@ -2814,8 +2848,10 @@ void UsermodRaceLink::applyAdvancedFields(uint8_t flags, const AdvancedFields& f
 void UsermodRaceLink::handleControl(uint8_t flags, const AdvancedFields& f) {
   haveControl = true;
   current.flags = flags;
-  // CONTROL is a new authoritative state — preempt any running indicator.
+  // CONTROL is a new authoritative state — preempt any running indicator
+  // and let a track effect fade out.
   cancelIndicator();
+  trackFx.release(millis());
 
   if (flags & RACELINK_FLAG_ARM_ON_SYNC) {
     pending.fields = f;
@@ -3813,7 +3849,10 @@ void UsermodRaceLink::cancelIndicator() {
 // touching any segment state. The underlying effect renders normally
 // each frame; we simply replace its output for the indicator duration.
 void UsermodRaceLink::handleOverlayDraw() {
-  if (!indicator.active) return;
+  if (!indicator.active) {
+    drawTrackFx();
+    return;
+  }
 
   // Strobe waveform mirrored from FX.cpp blink() (with strobe=true)
   // so the catalog ``speed`` field produces the same visual tempo as
@@ -3849,6 +3888,25 @@ void UsermodRaceLink::handleOverlayDraw() {
   if (seg.stop == 0) return; // invalid segment guard
   for (unsigned i = seg.start; i < seg.stop; ++i) {
     strip.setPixelColor(i, paintColor);
+  }
+}
+
+// Mix the seat colour into the main segment's pixels. WLED clears the frame
+// buffer and blends the segments into it before every overlay call, so each
+// frame starts from the untouched effect and nothing has to be restored.
+void UsermodRaceLink::drawTrackFx() {
+  const RaceLinkTrackFx::Tint tint = trackFx.tint(millis());
+  if (tint.level == 0) return;
+
+  // With realtime data (DDP, E1.31, ...) WLED does not rebuild the buffer, and
+  // the tint would add up from frame to frame. Same condition as in
+  // WS2812FX::show().
+  if (realtimeMode != REALTIME_MODE_INACTIVE && !useMainSegmentOnly
+      && realtimeOverride == REALTIME_OVERRIDE_NONE) return;
+
+  const Segment& seg = strip.getMainSegment();
+  for (unsigned i = seg.start; i < seg.stop; ++i) {
+    strip.setPixelColor(i, color_blend(strip.getPixelColorNoMap(i), tint.rgb, tint.level));
   }
 }
 

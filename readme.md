@@ -74,6 +74,7 @@ RaceLink_WLED/
 ├─ racelink_w5500_udp.h     W5500 UDP driver for the Ethernet node
 ├─ racelink_headless.h      headless-master mode
 ├─ racelink_indicators.h    LED feedback patterns
+├─ racelink_track_fx.h      soft overlays in a pilot's colour during a race
 ├─ racelink_epaper.h/.cpp   optional e-paper display support
 ├─ *_nvs.h                  persisted LED and radio configuration
 └─ readme.md
