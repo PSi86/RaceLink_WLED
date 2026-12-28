@@ -315,6 +315,9 @@ void UsermodRaceLink::loop() {
 
   // replaces the previous flag-/ISR-/onRx() handling
   RaceLinkTransport::service(rl, cb);
+#if !defined(RACELINK_ETH)
+  if (rfRestart.due(millis(), rl.txPending)) ESP.restart();
+#endif
   serviceStartupIdentifyReplies();
   // Deferred headless auto-resume: the startup IDENTIFY_REPLY sequence is done
   // (stage 2 = both replies sent, or adopted, or button-skipped). If a master
@@ -2467,12 +2470,10 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
       // reload NVS on the way back up. RadioLib has no clean "reset
       // PHY mid-flight" path on a node that may be in the middle of a
       // streaming RX, and a node-side reboot is operator-visible (a
-      // brief outage on a single device) rather than fleet-wide. The
-      // 50 ms delay lets the ACK frame finish leaving the radio
-      // before the SoC restarts.
-      delay(50);
-      ESP.restart();
-      // not reached
+      // brief outage on a single device) rather than fleet-wide.
+      // loop() restarts once the ACK queued above has left the radio;
+      // waiting here would keep it from being sent.
+      rfRestart.request(millis());
 #endif // !RACELINK_ETH
     } break;
 

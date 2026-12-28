@@ -9,6 +9,7 @@
 #else
   #include "racelink_transport_core.h"
 #endif
+#include "racelink_deferred_restart.h"
 #include "racelink_headless.h"
 #include "racelink_indicators.h"
 //#include "racelink_proto.h"
@@ -730,6 +731,9 @@ private:
   // knew is on the old one. Returns false and leaves everything alone when
   // the channel is not one this board may use.
   bool applyChannelFromSettings(uint8_t regionIndex, uint8_t channelId);
+
+  // Restart after an OPC_RF_CONFIG, once its ACK has left the radio.
+  RaceLinkDeferredRestart::DeferredRestart rfRestart;
 
   // Set by applySeededLedConfig() once it has asked WLED to rebuild its
   // busses. WLED performs that rebuild in loop() *after* it has called

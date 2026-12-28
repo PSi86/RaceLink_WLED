@@ -73,6 +73,7 @@ RaceLink_WLED/
 ├─ racelink_transport_*.h   radio and Ethernet transports
 ├─ racelink_w5500_udp.h     W5500 UDP driver for the Ethernet node
 ├─ racelink_headless.h      headless-master mode
+├─ racelink_deferred_restart.h  restart once the answer to the host is sent
 ├─ racelink_indicators.h    LED feedback patterns
 ├─ racelink_epaper.h/.cpp   optional e-paper display support
 ├─ *_nvs.h                  persisted LED and radio configuration
