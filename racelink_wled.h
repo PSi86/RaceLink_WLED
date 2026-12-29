@@ -1032,5 +1032,5 @@ private:
   // when a partial CONTROL arrives.
   void mergeFieldsIntoSnapshot(const AdvancedFields& f);
 
-  bool handleStreamPacket(const uint8_t* buf, uint8_t len, const uint8_t senderLast3[3]);
+  bool handleStreamPacket(const uint8_t* buf, uint8_t len, const RaceLinkProto::Header7& h);
 };

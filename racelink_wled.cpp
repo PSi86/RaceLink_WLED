@@ -1906,7 +1906,7 @@ void UsermodRaceLink::setApMode(bool enable) {
   }
 }
 
-bool UsermodRaceLink::handleStreamPacket(const uint8_t* buf, uint8_t len, const uint8_t senderLast3[3]) {
+bool UsermodRaceLink::handleStreamPacket(const uint8_t* buf, uint8_t len, const RaceLinkProto::Header7& h) {
   using namespace RaceLinkProto;
   if (len != (sizeof(Header7) + sizeof(P_Stream))) return false;
 
@@ -1916,7 +1916,17 @@ bool UsermodRaceLink::handleStreamPacket(const uint8_t* buf, uint8_t len, const 
   const RaceLinkTransport::StreamStatus status = RaceLinkTransport::handleStreamPacket(rl, p);
   if (status != RaceLinkTransport::StreamStatus::StreamEnd) return false;
 
-  sendAckTo(senderLast3, OPC_STREAM, ACK_OK);
+#if defined(RACELINK_STARTBLOCK)
+  const bool confirm = true;
+#else
+  // The pilots of a heat go to a whole group, and the host waits for its start
+  // blocks only. An ACK of every other node would take radio time and could
+  // cover theirs.
+  const bool confirm = !RaceLinkTransport::isBroadcast3(h.receiver);
+#endif
+  // Not "only for my slots": the host may count on more slots than this block
+  // has, and would send those again.
+  if (confirm) sendAckTo(h.sender, OPC_STREAM, ACK_OK);
 
   uint8_t streamLen = 0;
   const uint8_t* streamData = RaceLinkTransport::streamBuffer(rl, streamLen);
@@ -2406,7 +2416,7 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
     } break;
 
     case OPC_STREAM: {
-      acted = handleStreamPacket(buf, (uint8_t)len, h.sender);
+      acted = handleStreamPacket(buf, (uint8_t)len, h);
     } break;
 
     case OPC_HEADLESS: { // Headless Mode broadcast (2B body)
