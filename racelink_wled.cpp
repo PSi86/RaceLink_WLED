@@ -427,7 +427,7 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
   // WLED shows the brightness it is set to.
   if (dimmer.dimmed(millis())) {
     char line[24];
-    snprintf(line, sizeof(line), "dimmed to %u %%", (unsigned)(dimmer.level(millis()) * 100u / 255u));
+    snprintf(line, sizeof(line), "dimmed to %u %%", (unsigned)((dimmer.level(millis()) * 100u + 127u) / 255u));
     user.createNestedArray(F("RaceLink Fade")).add(line);
   }
 
