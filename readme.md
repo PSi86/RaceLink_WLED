@@ -130,7 +130,7 @@ Clone or download the official WLED repository, at the release this firmware is
 built against (see **Which WLED version** below):
 
 ```bash
-git clone --branch v16.0.1 https://github.com/wled/WLED.git
+git clone --branch v16.1.0 https://github.com/wled/WLED.git
 ```
 
 You can also fork it on GitHub first and then clone your fork.
@@ -203,22 +203,24 @@ This means that users should **start with the closest matching profile** and the
 
 ```json
 {
-  "ref": "v16.0.1",
-  "patch_prs": [5521]
+  "ref": "v16.1.0",
+  "patches": ["wled_patches/battery-um-data.patch"]
 }
 ```
 
 * `ref` — the wled/WLED tag to build against, or `"latest"` to resolve the
   newest published upstream release at build time.
-* `patch_prs` — upstream pull requests applied on top of that tag, in order.
-  `git apply` is strict here: a patch that no longer fits the tag fails the
-  build rather than being fuzzed into place.
+* `patches` — patch files in this repository, applied on top of that tag, in
+  order. `git apply` is strict here: a patch that no longer fits the tag fails
+  the build rather than being fuzzed into place.
+* `patch_prs` — numbers of upstream pull requests, applied before the files.
+  Meant for a trial: a pull request is fetched as it is on the day of the build.
 
 Both the compile-only build and the release read this file, so a pull request
 is compiled against the same tree a release would ship. Both workflows still
 take a `wled_ref` and a `wled_patch_prs` input for a one-off run; leaving them
 empty uses the pinned values, and `latest` / `none` are the ways to ask for
-something else explicitly.
+something else explicitly. `none` leaves out the patch files, too.
 
 Pinning is deliberate. Every build profile inherits its platform, toolchain and
 NeoPixelBus version from WLED's shared `[esp32]`, `[esp32s2]`, `[esp32s3]` and
@@ -227,12 +229,22 @@ ESP-IDF 4.4 to 5.5, so an unpinned build would adopt a new toolchain — and a
 different OTA story — the day the next WLED release appears, with no commit
 here to point at.
 
-`patch_prs` currently carries **wled/WLED#5521**, which exports the battery
-usermod's readings through `um_data`. Without it `getUMData(USERMOD_ID_BATTERY)`
-never succeeds and a node reports no battery state; nothing fails, the lookup is
-simply retried forever. The pull request is still open upstream, and
-wled/WLED#5399 rewrites the same file — once that merges, this patch stops
-applying and the dependency needs another answer.
+`battery-um-data.patch` lets the battery usermod export its readings through
+`um_data`. Without it `getUMData(USERMOD_ID_BATTERY)` never succeeds and a node
+reports no battery state; nothing fails, the lookup is simply retried forever.
+It goes back to wled/WLED#5521, which is written against 16.0 and does not fit
+16.1, where that usermod was rewritten. Two things are different from there:
+
+* The voltage is exported as measured. WLED 16.1 calls a reading above
+  `max-voltage` + 10 % invalid, and that limit is 4.2 V unless somebody changed
+  it. A node with a 2S pack would report no voltage at all. WLED's own info page
+  does show "invalid" for such a node until `max-voltage` is set to fit the pack.
+* One reading is exported at boot. Before, a node reported 0 V for the first ten
+  seconds.
+
+To carry the patch to another WLED version, apply it by hand in a checkout of
+that tag, then write `git diff -- usermods/Battery` back into the file, with LF
+line endings.
 
 ---
 

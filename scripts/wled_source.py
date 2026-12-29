@@ -1,7 +1,7 @@
 """The pinned WLED sources a RaceLink firmware image is built from.
 
-``wled_source.json`` names the upstream tag and the pull requests applied on
-top of it. Both workflows read it, and that is the whole point: with the ref
+``wled_source.json`` names the upstream tag and what is applied on top of it:
+pull requests, and patch files from this repository. Both workflows read it, and that is the whole point: with the ref
 resolved fresh on every run, the compile-only build on a pull request and the
 release built weeks later could rest on entirely different upstream trees, and
 neither would say so. A patch list that lives only in a ``workflow_dispatch``
@@ -30,7 +30,7 @@ NO_PATCHES = "none"
 
 # "notes" is prose for whoever opens the file next -- JSON has nowhere else to
 # record *why* a pull request is pinned. Everything else is a typo.
-_KNOWN_KEYS = frozenset({"ref", "patch_prs", "notes"})
+_KNOWN_KEYS = frozenset({"ref", "patch_prs", "patches", "notes"})
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,7 @@ class WledSource:
 
     ref: str
     patch_prs: str  # comma-separated, in application order; "" for none
+    patches: tuple[str, ...] = ()  # files in this repository, applied after them
 
 
 def source_pin_path(repo_root: Path | None = None) -> Path:
@@ -77,7 +78,25 @@ def parse_source_pin(payload: object) -> WledSource:
             )
         numbers.append(entry)
 
-    return WledSource(ref=ref.strip(), patch_prs=",".join(str(n) for n in numbers))
+    raw_patches = payload.get("patches", [])
+    if not isinstance(raw_patches, list):
+        raise ValueError(f"{SOURCE_PIN_FILENAME}: 'patches' must be a list of files")
+    for entry in raw_patches:
+        if (
+            not isinstance(entry, str)
+            or not entry.endswith(".patch")
+            or Path(entry).is_absolute()
+            or ".." in Path(entry).parts
+        ):
+            raise ValueError(
+                f"{SOURCE_PIN_FILENAME}: {entry!r} is not a .patch file in this repository"
+            )
+
+    return WledSource(
+        ref=ref.strip(),
+        patch_prs=",".join(str(n) for n in numbers),
+        patches=tuple(raw_patches),
+    )
 
 
 def load_source_pin(path: Path | None = None) -> WledSource:

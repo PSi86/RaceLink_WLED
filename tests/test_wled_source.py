@@ -66,6 +66,17 @@ class ParseSourcePinTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertEqual(parse_source_pin(payload).patch_prs, "")
 
+    def test_patches_are_files_of_this_repository(self):
+        pin = parse_source_pin({"ref": "v16.1.0", "patches": ["wled_patches/a.patch"]})
+        self.assertEqual(pin.patches, ("wled_patches/a.patch",))
+        self.assertEqual(parse_source_pin({"ref": "v16.1.0"}).patches, ())
+        for entry in ("a.txt", "../a.patch", 5521, None):
+            with self.subTest(entry=entry):
+                with self.assertRaisesRegex(ValueError, "not a .patch file"):
+                    parse_source_pin({"ref": "v16.1.0", "patches": [entry]})
+        with self.assertRaisesRegex(ValueError, "must be a list of files"):
+            parse_source_pin({"ref": "v16.1.0", "patches": "a.patch"})
+
     def test_notes_are_prose_and_not_a_typo(self):
         # JSON has nowhere else to record why a pull request is pinned.
         pin = parse_source_pin({"ref": "v16.0.1", "notes": ["why 5521 is here"]})

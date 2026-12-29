@@ -1,0 +1,77 @@
+diff --git a/usermods/Battery/Battery.cpp b/usermods/Battery/Battery.cpp
+index ea5c30fe..61f439d8 100644
+--- a/usermods/Battery/Battery.cpp
++++ b/usermods/Battery/Battery.cpp
+@@ -26,6 +26,12 @@ class UsermodBattery : public Usermod {
+     batteryConfig cfg;
+     float alpha = USERMOD_BATTERY_AVERAGING_ALPHA;
+ 
++    // --- Exported values (um_data) ---
++    // volatile: other usermods read them through a pointer, which the compiler does not see here
++    volatile float exportedVoltage = 0.0f; // V as measured, also outside [min-voltage, max-voltage]
++    volatile int8_t exportedLevel = -1;    // %, -1 = unknown
++    bool exportSettled = false;            // false until the first regular reading
++
+     // --- Timing ---
+     // longer intervals would let the battery drain past the auto-off threshold between two readings
+     static constexpr unsigned long MAX_READING_INTERVAL = 10UL * 60 * 1000; // 10 minutes
+@@ -120,6 +126,14 @@ class UsermodBattery : public Usermod {
+       #endif
+     }
+ 
++    // The range check compares with the limits of the configured type, 4.2 V by default. A pack of
++    // several cells with those limits is measured correctly all the same, so the voltage is exported
++    // with a filter of its own.
++    void exportReading(float rawVoltage) {
++      exportedVoltage = exportSettled ? exportedVoltage + alpha * (rawVoltage - exportedVoltage) : rawVoltage;
++      exportedLevel = bat->getLevel();
++    }
++
+ #ifndef WLED_DISABLE_MQTT
+     void addMqttSensor(const String &name, const String &type, const String &topic, const String &deviceClass, const String &unitOfMeasurement = "", const bool &isDiagnostic = false) {
+       StaticJsonDocument<600> doc;
+@@ -214,6 +228,22 @@ class UsermodBattery : public Usermod {
+         pinMode(batteryPin, INPUT);
+       #endif
+ 
++      if (!um_data) { // once: setup() runs again after a pin change, the pointers stay valid
++        um_data = new um_data_t;
++        um_data->u_size = 2;
++        um_data->u_type = new um_types_t[um_data->u_size];
++        um_data->u_data = new void*[um_data->u_size];
++        um_data->u_data[0] = (void*)&exportedVoltage;
++        um_data->u_type[0] = UMT_FLOAT;
++        um_data->u_data[1] = (void*)&exportedLevel;
++        um_data->u_type[1] = UMT_BYTE;
++      }
++
++      // Whoever asks within the initial delay gets this one reading instead of 0 V. It does not
++      // count for the filter, the level or auto-off.
++      exportSettled = false;
++      if (batteryPin >= 0) exportReading(readVoltage());
++
+       // First voltage reading is delayed to allow voltage stabilization after powering up
+       nextReadTime = millis() + initialDelay;
+ 
+@@ -253,6 +283,8 @@ class UsermodBattery : public Usermod {
+         // translate battery voltage into percentage
+         bat->calculateAndSetLevel(filteredVoltage);
+       }
++      exportReading(rawValue);
++      exportSettled = true;
+ 
+       // Auto off -- Master power off (only on a valid level)
+       if (autoOffEnabled && bat->getLevel() >= 0 && autoOffThreshold >= bat->getLevel())
+@@ -268,6 +300,12 @@ class UsermodBattery : public Usermod {
+       return USERMOD_ID_BATTERY;
+     }
+ 
++    bool getUMData(um_data_t **data) override {
++      if (!data || !um_data) return false;
++      *data = um_data;
++      return true;
++    }
++
+     // =============================================
+     //  JSON Info & State
+     // =============================================

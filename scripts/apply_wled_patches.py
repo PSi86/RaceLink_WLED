@@ -1,4 +1,6 @@
-"""Apply upstream WLED pull requests on top of a checked-out WLED ref.
+"""Apply our changes to WLED on top of a checked-out WLED ref.
+
+They come as upstream pull requests or as patch files of this repository.
 
 A RaceLink build sometimes needs an upstream change that is proposed but not
 yet released -- a fix to a usermod the profiles enable, say. The ref itself
@@ -25,9 +27,13 @@ its operator remembered it for -- and #5521 in particular fails silently when
 it is missed, because the battery data it exports is looked up at runtime and
 merely retried when absent. Passing ``none`` builds a stock tag anyway.
 
-With no pull requests to apply this is a pass-through: the ref is echoed
-unchanged and the tree is untouched, so the workflows need no conditional
-around it.
+A pull request is fetched as it is on the day of the build. When its author
+rebases it onto ``main``, it stops fitting the released tag, and no commit here
+says why. A patch file has neither problem, so that is the way for a change the
+firmware depends on.
+
+With nothing to apply this is a pass-through: the ref is echoed unchanged and
+the tree is untouched, so the workflows need no conditional around it.
 """
 
 from __future__ import annotations
@@ -76,7 +82,7 @@ def _parse_args() -> argparse.Namespace:
         help=(
             "Pull requests to apply, separated by commas or whitespace. If "
             "empty, apply the list pinned in wled_source.json; "
-            f"'{NO_PATCHES}' applies none."
+            f"'{NO_PATCHES}' applies none, and no patch file either."
         ),
     )
     return parser.parse_args()
@@ -114,12 +120,19 @@ def parse_pr_numbers(raw: str) -> list[int]:
     return numbers
 
 
-def label_ref(ref: str, pr_numbers: list[int]) -> str:
+def resolve_patch_files(raw: str, *, pinned: tuple[str, ...] | None = None) -> list[Path]:
+    """The pinned patch files, unless the input asks for a stock build."""
+    if str(raw).strip().lower() == NO_PATCHES:
+        return []
+    names = pinned if pinned is not None else load_source_pin().patches
+    return [ROOT / name for name in names]
+
+
+def label_ref(ref: str, pr_numbers: list[int], patch_files: list[Path] = ()) -> str:
     """Return the ref string to record for a tree with these patches applied."""
-    if not pr_numbers:
-        return ref
-    applied = "+".join(f"{WLED_REPOSITORY}#{number}" for number in pr_numbers)
-    return f"{ref}+{applied}"
+    applied = [f"{WLED_REPOSITORY}#{number}" for number in pr_numbers]
+    applied += [f"RaceLink:{path.stem}" for path in patch_files]
+    return "+".join([ref, *applied])
 
 
 def diff_url(pr_number: int) -> str:
@@ -140,28 +153,32 @@ def _read_diff(url: str) -> bytes:
         return response.read()
 
 
-def apply_pull_requests(*, wled_dir: Path, ref: str, pr_numbers: list[int]) -> str:
-    """Apply each pull request in order and return the ref label to record."""
+def _git_apply(wled_dir: Path, diff: bytes) -> None:
+    subprocess.run(["git", "apply", "--verbose", "-"], cwd=wled_dir, input=diff, check=True)
+
+
+def apply_patches(
+    *, wled_dir: Path, ref: str, pr_numbers: list[int], patch_files: list[Path] = ()
+) -> str:
+    """Apply pull requests, then files, in order; return the ref label to record."""
     for number in pr_numbers:
         # Progress goes to stderr: stdout carries the ref label the caller
         # captures.
         print(f"Applying {WLED_REPOSITORY}#{number} to {ref}", file=sys.stderr, flush=True)
-        diff = _read_diff(diff_url(number))
-        subprocess.run(
-            ["git", "apply", "--verbose", "-"],
-            cwd=wled_dir,
-            input=diff,
-            check=True,
-        )
-    return label_ref(ref, pr_numbers)
+        _git_apply(wled_dir, _read_diff(diff_url(number)))
+    for path in patch_files:
+        print(f"Applying {path.name} to {ref}", file=sys.stderr, flush=True)
+        _git_apply(wled_dir, path.read_bytes())
+    return label_ref(ref, pr_numbers, patch_files)
 
 
 def main() -> int:
     args = _parse_args()
-    label = apply_pull_requests(
+    label = apply_patches(
         wled_dir=args.wled_dir.resolve(),
         ref=args.wled_ref,
         pr_numbers=resolve_pr_numbers(args.patch_prs),
+        patch_files=resolve_patch_files(args.patch_prs),
     )
     sys.stdout.write(f"{label}\n")
     return 0

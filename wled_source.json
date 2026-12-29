@@ -1,6 +1,6 @@
 {
-  "ref": "v16.0.1",
-  "patch_prs": [5521],
+  "ref": "v16.1.0",
+  "patches": ["wled_patches/battery-um-data.patch"],
   "notes": [
     "The WLED sources a RaceLink firmware image is built from. Both workflows",
     "read this file, so the compile-only build on a pull request rehearses the",
@@ -13,12 +13,19 @@
     "ESP-IDF 4.4 to 5.5, and every RaceLink profile inherits from them. With",
     "'latest' that toolchain jump would land in a release without a commit here.",
     "",
-    "patch_prs: upstream pull requests applied on top of that tag, in order.",
-    "  5521 -- 'Integrate um_data structure to battery usermod'. Still open.",
-    "          Without it usermods/Battery exposes no um_data, so the RaceLink",
-    "          usermod's getUMData(USERMOD_ID_BATTERY) never succeeds and the",
-    "          node reports no battery state -- silently, since the lookup is",
-    "          retried rather than failed. Watch wled/WLED#5399, which rewrites",
-    "          the same file: once it merges this patch stops applying."
+    "patches: files in this repository, applied on top of that tag, in order.",
+    "  battery-um-data -- lets the battery usermod export its readings through",
+    "          um_data. Without it getUMData(USERMOD_ID_BATTERY) never succeeds",
+    "          and the node reports no battery state -- silently, since the",
+    "          lookup is retried rather than failed. The voltage is exported as",
+    "          measured: WLED 16.1 calls everything above max-voltage + 10 %",
+    "          invalid, and nodes with a 2S pack run on the default of 4.2 V.",
+    "          It also exports one reading at boot, so a node does not report",
+    "          0 V for its first ten seconds.",
+    "",
+    "patch_prs: numbers of upstream pull requests, applied before the files. For",
+    "  a trial only: a pull request is fetched as it is on the day of the build.",
+    "  wled/WLED#5521 is the origin of battery-um-data. It is written against",
+    "  16.0 and does not fit 16.1, where that usermod was rewritten."
   ]
 }

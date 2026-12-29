@@ -1,0 +1,2 @@
+# git apply compares line endings, too
+wled_patches/*.patch -text

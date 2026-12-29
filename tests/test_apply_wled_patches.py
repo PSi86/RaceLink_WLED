@@ -1,6 +1,17 @@
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
-from scripts.apply_wled_patches import diff_url, label_ref, parse_pr_numbers
+from scripts.apply_wled_patches import (
+    ROOT,
+    apply_patches,
+    diff_url,
+    label_ref,
+    parse_pr_numbers,
+    resolve_patch_files,
+)
+from scripts.wled_source import NO_PATCHES, load_source_pin
 
 
 class ParsePrNumbersTests(unittest.TestCase):
@@ -48,6 +59,44 @@ class LabelRefTests(unittest.TestCase):
             label_ref("v16.0.1", [5521, 5533]),
             "v16.0.1+wled/WLED#5521+wled/WLED#5533",
         )
+
+    def test_applied_files_are_named_after_the_pull_requests(self):
+        self.assertEqual(
+            label_ref("v16.1.0", [5533], [Path("wled_patches/battery-um-data.patch")]),
+            "v16.1.0+wled/WLED#5533+RaceLink:battery-um-data",
+        )
+
+
+class PatchFileTests(unittest.TestCase):
+    def test_the_pinned_files_exist_and_can_be_applied_as_they_are(self):
+        files = resolve_patch_files("")
+        self.assertEqual(files, [ROOT / name for name in load_source_pin().patches])
+        for path in files:
+            with self.subTest(path=path.name):
+                self.assertNotIn(b"\r", path.read_bytes(), "git apply compares line endings")
+
+    def test_a_list_of_pull_requests_does_not_drop_the_files(self):
+        # Trying out a pull request must not cost the node its battery state.
+        self.assertEqual(resolve_patch_files("5533", pinned=("a.patch",)), [ROOT / "a.patch"])
+
+    def test_a_stock_build_has_no_files_either(self):
+        self.assertEqual(resolve_patch_files(NO_PATCHES, pinned=("a.patch",)), [])
+
+    def test_a_file_changes_the_tree_and_one_that_does_not_fit_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "WLED"
+            tree.mkdir()
+            subprocess.run(["git", "init", "-q", str(tree)], check=True)
+            (tree / "a.txt").write_bytes(b"one\n")
+            patch = Path(tmp) / "two.patch"
+            patch.write_bytes(b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n")
+
+            label = apply_patches(wled_dir=tree, ref="v1", pr_numbers=[], patch_files=[patch])
+            self.assertEqual(label, "v1+RaceLink:two")
+            self.assertEqual((tree / "a.txt").read_bytes().strip(), b"two")
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                apply_patches(wled_dir=tree, ref="v1", pr_numbers=[], patch_files=[patch])
 
 
 class DiffUrlTests(unittest.TestCase):
