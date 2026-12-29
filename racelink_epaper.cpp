@@ -41,8 +41,14 @@
 #endif
 
 // Number of full-screen partial refreshes before a full refresh is enforced.
+// 0 = every refresh is a full one. The 3.7" panel needs that, see
+// GDEY037T03_NormalWaveform below.
 #ifndef RACELINK_EPAPER_PARTIAL_REFRESH_LIMIT
-  #define RACELINK_EPAPER_PARTIAL_REFRESH_LIMIT 5
+  #if defined(RACELINK_EPAPER_PANEL_E0213A367) || defined(RACELINK_EPAPER_PANEL_FC1)
+    #define RACELINK_EPAPER_PARTIAL_REFRESH_LIMIT 5
+  #else
+    #define RACELINK_EPAPER_PARTIAL_REFRESH_LIMIT 0
+  #endif
 #endif
 
 // Force a full refresh if no full refresh happened within this interval (6 min).
@@ -89,14 +95,6 @@ GxEPD2_290_BS.h, GxEPD2_290_BS.cpp: no changes */
 // pattern below if uncommented.)
 
 
-/* 3.7'' EPD Module, GDEY037T03 240x416, UC8253
-Issue: partial update (fast / normal) creates garbage display.
-GxEPD2_370_GDEY037T03.cpp: no changes
-GxEPD2_370_GDEY037T03.h:
-    static const bool hasFastPartialUpdate = false; // set this false to force full refresh always
-    static const bool useFastFullUpdate = false; // set false for extended (low) temperature range, 1005000us vs 2950000us
-*/
-
 // GxEPD2_EPD's _cs/_dc/_rst/_busy are protected: derive a thin wrapper that
 // inherits the constructor and exposes a setPins() method so we can apply
 // runtime-configured pin numbers before display.init() is called. This avoids
@@ -122,7 +120,41 @@ GxEPD2_370_GDEY037T03.h:
   #define RACELINK_EPAPER_BASE_PANEL GxEPD2_213_FC1
   #define RACELINK_EPAPER_FORK_PANEL 1
 #else
-  #define RACELINK_EPAPER_BASE_PANEL GxEPD2_370_GDEY037T03
+  // The driver of the 3.7" panel (GDEY037T03, controller UC8253) has two fast
+  // refreshes, which leave a dirty picture on the start blocks. The partial one
+  // only moves pixels that differ from the previous picture in the controller's
+  // memory, and nobody writes that one again after the deep sleep between two
+  // pictures. Both force a fixed temperature to get a shorter waveform.
+  // The library switches them by constants in its header. Editing those does not
+  // last: PlatformIO loads the library anew for every new environment, and the
+  // release build always does. So the refresh is replaced here: always the whole
+  // screen, with the waveform the controller picks by its own sensor. According
+  // to the driver that takes about 3 s instead of 1 s.
+  class GDEY037T03_NormalWaveform : public GxEPD2_370_GDEY037T03
+  {
+  public:
+    using GxEPD2_370_GDEY037T03::GxEPD2_370_GDEY037T03;
+    static const bool hasFastPartialUpdate = false; // read by GxEPD2_BW
+
+    void refresh(bool /*partial_update_mode*/ = false)
+    {
+      _writeCommand(0x50); // VCOM and data interval: border follows the picture
+      _writeData(0x97);
+      _writeCommand(0x04); // power on
+      _waitWhileBusy("power on", power_on_time);
+      _writeCommand(0x12); // display refresh
+      _waitWhileBusy("refresh", NORMAL_REFRESH_MS);
+      _writeCommand(0x02); // power off
+      _waitWhileBusy("power off", power_off_time);
+      _power_is_on = false;
+      _initial_refresh = false;
+    }
+    void refresh(int16_t, int16_t, int16_t, int16_t) { refresh(false); }
+
+  private:
+    static const uint16_t NORMAL_REFRESH_MS = 3000; // only used if no BUSY pin is wired
+  };
+  #define RACELINK_EPAPER_BASE_PANEL GDEY037T03_NormalWaveform
 #endif
 
 class GxEPD2_Panel_Configurable : public RACELINK_EPAPER_BASE_PANEL
