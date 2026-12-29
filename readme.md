@@ -70,6 +70,7 @@ RaceLink_WLED/
 ├─ version.json             the RaceLink_WLED release version
 ├─ racelink_wled.h/.cpp     the usermod itself
 ├─ racelink_proto.h         the RaceLink wire protocol
+├─ racelink_channel_label.h which channel number a node shows at boot
 ├─ racelink_transport_*.h   radio and Ethernet transports
 ├─ racelink_w5500_udp.h     W5500 UDP driver for the Ethernet node
 ├─ racelink_headless.h      headless-master mode

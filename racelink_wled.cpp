@@ -4,6 +4,7 @@
 #include "rf_config_nvs.h"
 #include "led_config_nvs.h"
 #include "racelink_rf_channels.h"
+#include "racelink_channel_label.h"
 
 #ifdef RACELINK_EPAPER
 #include "racelink_epaper.h"
@@ -1119,18 +1120,15 @@ bool UsermodRaceLink::radioInit() {
     RfConfigNvs::store(g_activeRfConfig);
   }
 
-  // Which channel are we on? The stored identity is authoritative when it
-  // is there; a config that arrived over LoRa carries PHY values only, so
-  // it gets identified here -- or is honestly reported as custom.
+  // Which channel are we on? The PHY values decide, and the stored number
+  // is corrected to match them -- or to "custom". See
+  // racelink_channel_label.h for why it can be wrong.
   {
     uint8_t regionIndex, channelId;
-    if (!RfConfigNvs::loadIdentity(regionIndex, channelId)) {
-      RaceLinkChannels::identify(g_activeRfConfig.freq_hz, g_activeRfConfig.bw_khz_x10,
-                                 g_activeRfConfig.sf, g_activeRfConfig.cr_den,
-                                 g_activeRfConfig.sync_word, g_activeRfConfig.tx_power_dbm,
-                                 g_activeRfConfig.preamble, regionIndex, channelId);
-      RfConfigNvs::storeIdentity(regionIndex, channelId);
-    }
+    const bool stored = RfConfigNvs::loadIdentity(regionIndex, channelId);
+    const RaceLinkChannels::Label label = RaceLinkChannels::labelFor(
+        g_activeRfConfig, stored, regionIndex, channelId, cfgRegionIndex, cfgChannelId);
+    if (label.store) RfConfigNvs::storeIdentity(label.region, label.channel);
 
     // cfg.json carries the channel the last settings save left behind. If
     // NVS disagrees, the channel moved by a route that never touched the
@@ -1138,18 +1136,23 @@ bool UsermodRaceLink::radioInit() {
     // move like any other, so the learned master, which belongs to the old
     // channel, must not be re-adopted. Same reasoning as the OPC_RF_CONFIG
     // handler, which does this for the over-the-air case.
-    if (cfgChannelId != RaceLinkChannels::CHANNEL_NONE &&
-        (cfgRegionIndex != regionIndex || cfgChannelId != channelId)) {
+    if (label.moved) {
       DEBUG_PRINTF_P(PSTR("[RaceLink] channel changed outside the UI (cfg %u/%u -> nvs %u/%u); "
                           "dropping the persisted master\n"),
                      (unsigned)cfgRegionIndex, (unsigned)cfgChannelId,
-                     (unsigned)regionIndex, (unsigned)channelId);
+                     (unsigned)label.region, (unsigned)label.channel);
       macFilterPersist = false;
       clearMaster();
       configNeedsWrite = true;
     }
-    cfgRegionIndex = regionIndex;
-    cfgChannelId   = channelId;
+    // cfg.json has to follow a corrected number, or the next boot would
+    // take the difference for a move.
+    if (cfgChannelId != RaceLinkChannels::CHANNEL_NONE &&
+        (cfgRegionIndex != label.region || cfgChannelId != label.channel)) {
+      configNeedsWrite = true;
+    }
+    cfgRegionIndex = label.region;
+    cfgChannelId   = label.channel;
   }
 
   RaceLinkTransport::PhyCfg phy;
