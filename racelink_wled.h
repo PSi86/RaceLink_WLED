@@ -12,6 +12,7 @@
 #include "racelink_headless.h"
 #include "racelink_indicators.h"
 #include "racelink_track_fx.h"
+#include "racelink_fade.h"
 //#include "racelink_proto.h"
 
 // ===================== RaceLink / RadioLib =====================
@@ -132,8 +133,9 @@ using GateCore = DeviceState;  // alias kept for existing call sites
 
 // PRESET packet (OPC_PRESET, 4B P_Preset):
 //   groupId    : group selector
-//   flags      : IGNORED by WLED (still on the wire for host compatibility).
+//   flags      : mostly IGNORED by WLED (still on the wire for host compatibility).
 //                Flags are processed only from OPC_CONTROL — single writer rule.
+//                Exceptions: OFFSET_MODE (acceptance gate) and KEEP_DIMMING.
 //                Consequence: PRESET cannot be armed and cannot drive
 //                FORCE_TT0 / FORCE_REAPPLY. Use OPC_CONTROL for those.
 //   presetId   : presetId (1..250) — applied immediately on receipt.
@@ -144,10 +146,12 @@ using GateCore = DeviceState;  // alias kept for existing call sites
 enum GateCfgFlags : uint8_t {
   RACELINK_FLAG_POWER_ON        = 1u << 0,  // desired power state (1=on). If 0 -> bri forced to 0 on start.
   RACELINK_FLAG_ARM_ON_SYNC     = 1u << 1,  // if set: do not apply preset until first SYNC arrives
-  RACELINK_FLAG_HAS_BRI         = 1u << 2,  // if set: CONFIG includes explicit brightness; if not set: brightness may come from SYNC (live)
+  RACELINK_FLAG_HAS_BRI         = 1u << 2,  // if set: CONFIG includes explicit brightness; if not set: brightness stays as it is
   RACELINK_FLAG_FORCE_TT0       = 1u << 3,  // if set: force transition delay to 0 when starting the preset
   RACELINK_FLAG_FORCE_REAPPLY   = 1u << 4,  // if set: re-apply preset even if it's already active
   RACELINK_FLAG_OFFSET_MODE     = 1u << 5,  // if set: respect the groupDelay and groupQuotient (enable timebase offsets between groups, e.g. for staggered effects)
+  RACELINK_FLAG_KEEP_DIMMING    = 1u << 6,  // if set: a dimmed node stays dimmed (OPC_FADE); if not set: the colour ends the dimming
+  RACELINK_FLAG_DIMMED          = 1u << 7,  // STATUS_REPLY only: the output is dimmed by OPC_FADE. Ignored on receipt.
 };
 
 // StatusReply config byte flags
@@ -471,8 +475,12 @@ private:
   // When the arming CONTROL has OFFSET_MODE set, ``pending.offsetMs`` is
   // snapshotted from the active offset value at arm time so a later
   // OPC_OFFSET cannot retroactively shift this queued effect.
+  // ``pending.flags`` keeps the flags of the arming message itself:
+  // current.flags follows the node's state in the meantime, and a node that is
+  // dark while something changes would otherwise lose its POWER_ON.
   struct PendingControl {
     AdvancedFields fields{};
+    uint8_t  flags    = 0;
     uint32_t rxAtMs   = 0;
     uint16_t offsetMs = 0;
     bool     valid    = false;
@@ -485,8 +493,7 @@ private:
   // exact apply path the SYNC handler used to run inline.
   bool           pendingDeferred         = false;
   uint32_t       pendingDeferredAt       = 0;   // local millis() one-shot deadline
-  uint8_t        pendingDeferredFlags    = 0;   // snapshot of current.flags at SYNC time
-  uint8_t        pendingDeferredBri      = 0;   // briFromPkt captured at SYNC
+  uint8_t        pendingDeferredFlags    = 0;   // pending.flags at SYNC time
   AdvancedFields pendingDeferredFields{};
   uint16_t       pendingDeferredOffsetMs = 0;   // captured pending.offsetMs; consumed by serviceDeferredApply
 
@@ -531,8 +538,6 @@ private:
   OffsetConfig active;
   OffsetConfig pendingChange;
   bool         pendingChangeValid = false;
-
-  bool haveControl = false;   // set true after first PRESET or CONTROL packet
 
   // last received SYNC phase (for unwrap/filter)
   bool     haveSync = false;
@@ -669,6 +674,10 @@ private:
   // Soft overlay in a pilot's colour during a race (OPC_SEAT_COLORS,
   // OPC_TRACK_FX). An active indicator hides it.
   RaceLinkTrackFx::Player trackFx;
+
+  // Dimming by the host (OPC_FADE). Track effects and indicators are painted
+  // on top of it and stay visible.
+  RaceLinkFade::Dimmer dimmer;
 
   // Discovery reply target
   uint8_t targetForReplyLast3[3] = {0};
@@ -904,6 +913,12 @@ private:
   // Paint the running track effect over the main segment.
   void drawTrackFx();
 
+  // Dim the finished frame.
+  void drawDimming();
+
+  // End the dimming, because a new colour or somebody at the node takes over.
+  void endDimming();
+
   // Radio helpers
   bool radioInit();
   //void radioStartRx();
@@ -957,7 +972,7 @@ private:
   // when clear, only the timebase is adjusted; when set, any pending
   // arm-on-sync state materialises. See the P_Sync comment in
   // racelink_proto.h for the wire-format contract.
-  void handleSync(uint32_t ts24, uint8_t briFromPkt, uint8_t syncFlags);
+  void handleSync(uint32_t ts24, uint8_t syncFlags);
 
   // OFFSET handler (OPC_OFFSET, variable-length 2..7 B). Parses the body
   // (mode discriminator + mode-specific payload) and writes the result

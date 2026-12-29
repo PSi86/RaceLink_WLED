@@ -296,6 +296,7 @@ void UsermodRaceLink::loop() {
   serviceSceneRebroadcast(nowMs);
   serviceIndicator(nowMs);
   trackFx.active(nowMs);  // notes the end of a tint also while nothing is drawn
+  dimmer.service(nowMs);
 
   // The bus rebuild requested by applySeededLedConfig() happens in WLED's
   // loop *after* it has called UsermodManager::loop() (wled.cpp: usermods
@@ -420,6 +421,14 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
     }
     JsonArray row = user.createNestedArray(F("RaceLink Track FX"));
     row.add(line);
+  }
+
+  // Dimming by the host. Without this row a dark node looks broken here, because
+  // WLED shows the brightness it is set to.
+  if (dimmer.dimmed(millis())) {
+    char line[24];
+    snprintf(line, sizeof(line), "dimmed to %u %%", (unsigned)(dimmer.level(millis()) * 100u / 255u));
+    user.createNestedArray(F("RaceLink Fade")).add(line);
   }
 
   // RX counters
@@ -976,6 +985,11 @@ void UsermodRaceLink::onStateChange(uint8_t mode) {
 
   if (bri > 0) current.flags |= RACELINK_FLAG_POWER_ON;
   else         current.flags &= (uint8_t)~RACELINK_FLAG_POWER_ON;
+
+  // Everything the host sends is applied with NO_NOTIFY and decides about the
+  // dimming itself. Anything else is somebody at the node (web page, button)
+  // who must see what they do.
+  if (mode != CALL_MODE_NO_NOTIFY) endDimming();
 
   // currentPreset is the WLED preset index (0 = none).
   // Do NOT map effectCurrent -> presetId (different concept).
@@ -1838,6 +1852,7 @@ void UsermodRaceLink::serviceButtonFade(uint32_t now) {
   if ((now - btn.lastFadeTickMs) < RACELINK_BTN_FADE_TICK_MS) return;
 
   btn.lastFadeTickMs = now;
+  endDimming();
 
   // Non-linear step ("S-curve"): smaller deltas near the limits so the
   // operator can dial in min/max comfortably, larger deltas in the middle
@@ -2086,6 +2101,10 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
       }
 
       // as before: group 0 allows setting / or "255" special-case logic...
+      // The host names groups in a fade. A node that leaves its group would
+      // miss the way back. "Re-sync group config" sends the same group again
+      // and must not brighten anything.
+      if (p.groupId != current.groupId) endDimming();
       current.groupId = p.groupId;
 
       learnMasterFromSender(h.sender, /*persistIfEnabled*/true);
@@ -2155,9 +2174,9 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
       const uint32_t ts24 = ((uint32_t)body[0])
                           | ((uint32_t)body[1] << 8)
                           | ((uint32_t)body[2] << 16);
-      const uint8_t brightness = body[3];
+      // body[3] was a brightness, see P_Sync in racelink_proto.h
       const uint8_t syncFlags  = (bodyLen >= 5) ? body[4] : 0;
-      handleSync(ts24, brightness, syncFlags);
+      handleSync(ts24, syncFlags);
       acted = true;
       //DEBUG_PRINTLN(F("[RaceLink] SYNC -> processed"));
     } break;
@@ -2425,6 +2444,13 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
                      (unsigned)p.fromGroup, (unsigned)p.toGroup, (unsigned)p.level);
     } break;
 
+    case OPC_FADE: { // Dim groups to a share of their brightness (variable-length body)
+      if (!dimmer.onFade(buf + sizeof(Header7), bodyLen, current.groupId, millis())) break;
+      acted = true;
+      DEBUG_PRINTF_P(PSTR("[RaceLink] FADE -> id=%u level=%u\n"),
+                     (unsigned)buf[sizeof(Header7) + 1], (unsigned)buf[sizeof(Header7) + 2]);
+    } break;
+
     case OPC_RF_CONFIG: { // Write LoRa PHY config (12 B P_RfConfig)
 #if defined(RACELINK_ETH)
       // No LoRa PHY on Ethernet builds — reject (unicast) so the node never
@@ -2611,6 +2637,7 @@ void UsermodRaceLink::sendStatusReplyTo(const uint8_t destLast3[3]) {
   {
     uint8_t fl = current.flags;
     if (bri > 0) fl |= RACELINK_FLAG_POWER_ON; else fl &= (uint8_t)~RACELINK_FLAG_POWER_ON;
+    if (dimmer.dimmed(millis())) fl |= RACELINK_FLAG_DIMMED; else fl &= (uint8_t)~RACELINK_FLAG_DIMMED;
     p.flags      = fl;
     uint8_t cfg = 0;
     if (macFilterEnabled) cfg |= RACELINK_CFG_MAC_FILTER_ENABLED;
@@ -2705,9 +2732,8 @@ void UsermodRaceLink::sendRfConfigReplyTo(const uint8_t destLast3[3]) {
 // the queued effect-parameter overrides will overlay on top of the loaded
 // preset on the next SYNC. The OFFSET_MODE flag IS honoured because the
 // gate (in handlePacket) already filtered on it; we use it to propagate the
-// per-device phase offset onto strip.timebase.
+// per-device phase offset onto strip.timebase. KEEP_DIMMING is honoured too.
 void UsermodRaceLink::handlePreset(const RaceLinkProto::P_Preset& p) {
-  haveControl = true;
   // PRESET is a new authoritative state — preempt any running indicator
   // and let a track effect fade out.
   cancelIndicator();
@@ -2721,6 +2747,7 @@ void UsermodRaceLink::handlePreset(const RaceLinkProto::P_Preset& p) {
 
   refreshFieldsFromSegment();
   stateUpdated(CALL_MODE_NO_NOTIFY);
+  if (!(p.flags & RACELINK_FLAG_KEEP_DIMMING)) endDimming();
 
   // Update the per-device phase offset for cyclic effects in the loaded
   // preset. With OFFSET_MODE flag set, compute against the now-active
@@ -2824,7 +2851,7 @@ void UsermodRaceLink::applyAdvancedFields(uint8_t flags, const AdvancedFields& f
   // Power/brightness: identical semantics to OPC_PRESET path.
   //  - POWER_ON=0     -> bri forced to 0
   //  - HAS_BRI + BRI  -> explicit brightness from body
-  //  - otherwise      -> bri left untouched (SYNC may drive it later)
+  //  - otherwise      -> bri left untouched
   if (!(flags & RACELINK_FLAG_POWER_ON)) {
     bri = 0;
   } else if ((flags & RACELINK_FLAG_HAS_BRI) && (f.fieldMask & RL_CTRL_F_BRIGHTNESS)) {
@@ -2838,6 +2865,8 @@ void UsermodRaceLink::applyAdvancedFields(uint8_t flags, const AdvancedFields& f
     stateUpdated(CALL_MODE_NO_NOTIFY);
   }
 
+  if (!(flags & RACELINK_FLAG_KEEP_DIMMING)) endDimming();
+
   if (ttForced) transitionDelay = prevTT;
 }
 
@@ -2846,7 +2875,6 @@ void UsermodRaceLink::applyAdvancedFields(uint8_t flags, const AdvancedFields& f
 // here so flag-driven semantics (ARM, FORCE_*, OFFSET_MODE) are interpreted
 // in exactly one place.
 void UsermodRaceLink::handleControl(uint8_t flags, const AdvancedFields& f) {
-  haveControl = true;
   current.flags = flags;
   // CONTROL is a new authoritative state — preempt any running indicator
   // and let a track effect fade out.
@@ -2855,6 +2883,7 @@ void UsermodRaceLink::handleControl(uint8_t flags, const AdvancedFields& f) {
 
   if (flags & RACELINK_FLAG_ARM_ON_SYNC) {
     pending.fields = f;
+    pending.flags  = flags;
     pending.rxAtMs = millis();
     // Evaluate the *effective* config (pending if set, else active) against
     // this device's groupId and snapshot the result. Using the effective
@@ -3046,14 +3075,6 @@ void UsermodRaceLink::serviceDeferredApply() {
 
   applyAdvancedFields(pendingDeferredFlags, pendingDeferredFields);
 
-  if ((pendingDeferredFlags & RACELINK_FLAG_POWER_ON) &&
-      !(pendingDeferredFlags & RACELINK_FLAG_HAS_BRI)) {
-    if (pendingDeferredBri != bri) {
-      bri = pendingDeferredBri;
-      stateUpdated(CALL_MODE_NO_NOTIFY);
-    }
-  }
-
   mergeFieldsIntoSnapshot(pendingDeferredFields);
   current.brightness = bri;
 
@@ -3118,7 +3139,7 @@ void UsermodRaceLink::mergeFieldsIntoSnapshot(const AdvancedFields& f) {
 // pending arm-on-sync materialisation is gated on SYNC_FLAG_TRIGGER_ARMED
 // so an autosync pulse cannot fire armed effects ahead of the scene
 // runner's deliberate sync.
-void UsermodRaceLink::handleSync(uint32_t ts24, uint8_t briFromPkt, uint8_t syncFlags) {
+void UsermodRaceLink::handleSync(uint32_t ts24, uint8_t syncFlags) {
   using namespace RaceLinkProto;  // for SYNC_FLAG_TRIGGER_ARMED
   const bool fireArmed = (syncFlags & SYNC_FLAG_TRIGGER_ARMED) != 0;
   const uint32_t nowMs = millis();
@@ -3190,17 +3211,7 @@ lastSyncLocalMs = nowMs;
     //   offsetMs >  0 -> snapshot state and defer until ``millis() + offsetMs``;
     //                    the per-loop ``serviceDeferredApply()`` runs the apply.
     if (pending.offsetMs == 0) {
-      applyAdvancedFields(current.flags, pending.fields);
-
-      // If the queued CONTROL had no brightness but POWER_ON is set, take live
-      // brightness from the SYNC packet.
-      if ((current.flags & RACELINK_FLAG_POWER_ON) &&
-          !(current.flags & RACELINK_FLAG_HAS_BRI)) {
-        if (briFromPkt != bri) {
-          bri = briFromPkt;
-          stateUpdated(CALL_MODE_NO_NOTIFY);
-        }
-      }
+      applyAdvancedFields(pending.flags, pending.fields);
 
       mergeFieldsIntoSnapshot(pending.fields);
       current.brightness = bri;
@@ -3218,8 +3229,7 @@ lastSyncLocalMs = nowMs;
     // / OPC_CONTROL packet between now and the deadline does not shift this
     // queued effect. ``handleControl()`` clears ``pendingDeferred`` if a
     // brand-new CONTROL re-arms before the deadline.
-    pendingDeferredFlags    = current.flags;
-    pendingDeferredBri      = briFromPkt;
+    pendingDeferredFlags    = pending.flags;
     pendingDeferredFields   = pending.fields;
     pendingDeferredAt       = nowMs + pending.offsetMs;
     pendingDeferredOffsetMs = pending.offsetMs;  // captured for serviceDeferredApply
@@ -3227,16 +3237,6 @@ lastSyncLocalMs = nowMs;
 
     pending.valid = false;
     return;
-  }
-
-  // ---- optional live brightness via SYNC (only if last CONTROL had NO brightness) ----
-  if (haveControl && !(current.flags & RACELINK_FLAG_HAS_BRI)) {
-    const uint8_t desiredBri = (current.flags & RACELINK_FLAG_POWER_ON) ? briFromPkt : 0;
-    if (desiredBri != bri) {
-      bri = desiredBri;
-      current.brightness = bri;
-      stateUpdated(CALL_MODE_NO_NOTIFY);
-    }
   }
 }
 
@@ -3500,7 +3500,7 @@ void UsermodRaceLink::headlessBroadcastSync(uint32_t now) {
   out[n++] = (uint8_t)(ts24 & 0xFF);
   out[n++] = (uint8_t)((ts24 >> 8) & 0xFF);
   out[n++] = (uint8_t)((ts24 >> 16) & 0xFF);
-  out[n++] = bri;  // current brightness — handleSync uses it only when haveControl && !HAS_BRI
+  out[n++] = bri;  // ignored since protocol 2.2, see P_Sync; the 4 B form needs the byte
 
   // SYNC bypasses LBT via scheduleSend's jitterMaxMs=0 universal-bypass
   // branch (see racelink_transport_core.h scheduleSend doc). The precision
@@ -3742,6 +3742,7 @@ void UsermodRaceLink::applyLocalScene(uint8_t sceneId, uint8_t brightness) {
     bri = 0;
     setActivePhaseOffsetMs(newOffsetMs);
     stateUpdated(CALL_MODE_NO_NOTIFY);
+    endDimming();
     return;
   }
 
@@ -3754,6 +3755,7 @@ void UsermodRaceLink::applyLocalScene(uint8_t sceneId, uint8_t brightness) {
     bri = brightness ? brightness : briS;
     setActivePhaseOffsetMs(newOffsetMs);
     stateUpdated(CALL_MODE_NO_NOTIFY);
+    endDimming();
     return;
   }
 
@@ -3772,6 +3774,7 @@ void UsermodRaceLink::applyLocalScene(uint8_t sceneId, uint8_t brightness) {
   bri = brightness ? brightness : briS;
   setActivePhaseOffsetMs(newOffsetMs);
   stateUpdated(CALL_MODE_NO_NOTIFY);
+  endDimming();
 }
 
 // ===================== Indicators =====================
@@ -3849,6 +3852,8 @@ void UsermodRaceLink::cancelIndicator() {
 // touching any segment state. The underlying effect renders normally
 // each frame; we simply replace its output for the indicator duration.
 void UsermodRaceLink::handleOverlayDraw() {
+  drawDimming();
+
   if (!indicator.active) {
     drawTrackFx();
     return;
@@ -3891,18 +3896,39 @@ void UsermodRaceLink::handleOverlayDraw() {
   }
 }
 
+// With realtime data (DDP, E1.31, ...) WLED does not rebuild the buffer, and
+// whatever is mixed into it would add up from frame to frame. Same condition as
+// in WS2812FX::show().
+static bool frameIsRebuilt() {
+  return realtimeMode == REALTIME_MODE_INACTIVE || useMainSegmentOnly
+      || realtimeOverride > REALTIME_OVERRIDE_NONE;
+}
+
+// Dim all pixels. WLED applies its colour gamma after this, so equal steps of
+// the level look equal to the eye.
+void UsermodRaceLink::drawDimming() {
+  const uint8_t level = dimmer.level(millis());
+  if (level == RaceLinkFade::FULL || !frameIsRebuilt()) return;
+  const unsigned n = strip.getLengthTotal();
+  for (unsigned i = 0; i < n; ++i) {
+    strip.setPixelColor(i, color_fade(strip.getPixelColorNoMap(i), level));
+  }
+}
+
+// The light comes back as fast as WLED blends the new colour in. If the node is
+// switched off instead, it goes out first.
+void UsermodRaceLink::endDimming() {
+  const uint16_t transitionMs = strip.getTransition();
+  if (bri == 0) dimmer.endWhenOff(millis(), transitionMs);
+  else          dimmer.end(millis(), transitionMs);
+}
+
 // Mix the seat colour into the main segment's pixels. WLED clears the frame
 // buffer and blends the segments into it before every overlay call, so each
 // frame starts from the untouched effect and nothing has to be restored.
 void UsermodRaceLink::drawTrackFx() {
   const RaceLinkTrackFx::Tint tint = trackFx.tint(millis());
-  if (tint.level == 0) return;
-
-  // With realtime data (DDP, E1.31, ...) WLED does not rebuild the buffer, and
-  // the tint would add up from frame to frame. Same condition as in
-  // WS2812FX::show().
-  if (realtimeMode != REALTIME_MODE_INACTIVE && !useMainSegmentOnly
-      && realtimeOverride == REALTIME_OVERRIDE_NONE) return;
+  if (tint.level == 0 || !frameIsRebuilt()) return;
 
   const Segment& seg = strip.getMainSegment();
   for (unsigned i = seg.start; i < seg.stop; ++i) {
