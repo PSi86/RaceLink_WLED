@@ -24,7 +24,6 @@ extern "C" {
   #include "esp_mac.h"   // for esp_read_mac / ESP_MAC_WIFI_STA
 }
 
-#define FW_VERSION 2 // Version of the RaceLink WLED Plugin
 
 #ifndef DEV_TYPE
   #define DEV_TYPE 10 // WLED Device type for RaceLink

@@ -5,6 +5,7 @@
 #include "led_config_nvs.h"
 #include "racelink_rf_channels.h"
 #include "racelink_channel_label.h"
+#include "racelink_version.h"
 
 #ifdef RACELINK_EPAPER
 #include "racelink_epaper.h"
@@ -353,6 +354,8 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
   // "u" = object; each row is an array [labelValue1, labelValue2, ...]
   JsonObject user = root["u"];
   if (user.isNull()) user = root.createNestedObject("u");
+
+  user.createNestedArray(F("RaceLink Version")).add(F(RACELINK_VERSION));
 
 #if defined(RACELINK_ETH)
   // Ethernet link + IP status (replaces the LoRa radio-init line).
@@ -2583,7 +2586,7 @@ bool UsermodRaceLink::sendIdentifyReplyTo(const uint8_t destLast3[3], bool inclu
   uint8_t out[32];
 
   P_IdentifyReply p{};
-  p.fw = PROTO_VER_MAJOR; // fw = protocol version
+  p.fw = release_byte(RACELINK_VERSION_MAJOR, RACELINK_VERSION_MINOR);
   p.caps            = DEV_TYPE; // rename caps to dev_type
   p.groupId         = current.groupId;
 

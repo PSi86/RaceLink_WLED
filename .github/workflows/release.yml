@@ -175,7 +175,7 @@ jobs:
 
       - name: Commit release metadata
         run: |
-          git add version.json
+          git add version.json racelink_version.h
           if git diff --cached --quiet; then
             echo "Release metadata did not change"
           else
