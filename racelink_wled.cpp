@@ -156,6 +156,10 @@ void UsermodRaceLink::setup() {
   // applyRaceLinkDefaults() is what pushes that into seg[0].
   applySeededLedConfig();
 
+  #if defined(RACELINK_STARTBLOCK) && !defined(RACELINK_STARTBLOCK_FIXED)
+    if (startblockDisplay.load()) configNeedsWrite = true;
+  #endif
+
   // Re-apply fleet-uniformity defaults (FPS, ABL, gamma) before anything else
   // runs. By now WLED has deserialised cfg.json, so the affected globals carry
   // whatever the operator's saved config said — possibly drifted from the
@@ -832,12 +836,8 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
     {
       int saved = -1;
       getJsonValue(top[F("Startblock Display")], saved);
-      const RaceLinkStartblock::Display wanted =
-        RaceLinkStartblock::fromConfig(saved, !top[F("Number of Slots (1-8)")].isNull());
-      // Written at once, so that what a node was before 1.1.0 is asked only once.
-      if (saved < 0) configNeedsWrite = true;
-      if (bootConfigDone && wanted != startblockDisplay) settingsRestart.request(millis());
-      startblockDisplay = wanted;
+      if (startblockDisplay.read(saved, !top[F("Number of Slots (1-8)")].isNull())) settingsRestart.request(millis());
+      if (saved < 0) configNeedsWrite = true;  // the file shows it from now on
     }
     #endif
   #endif
@@ -2381,8 +2381,7 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
       }
       #if !defined(RACELINK_STARTBLOCK_FIXED)
       else if (p.option == 0x8E) { // The display of a start block, 0 = this node is none
-        if (RaceLinkStartblock::known(p.data0) && startblockDisplay != p.data0) {
-          startblockDisplay = (RaceLinkStartblock::Display)p.data0;
+        if (RaceLinkStartblock::known(p.data0) && startblockDisplay.set((RaceLinkStartblock::Display)p.data0)) {
           configNeedsWrite = true;
           serializeConfigToFS();  // the loop does not get to it before the restart
           rfRestart.request(millis());

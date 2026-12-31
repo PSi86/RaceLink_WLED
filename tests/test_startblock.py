@@ -32,6 +32,7 @@ class StartblockTest(unittest.TestCase):
             exe = Path(tmp) / "program"
             build = subprocess.run(
                 [GXX, "-std=gnu++11", "-O1", "-Wall", "-Wextra", "-I", str(ROOT),
+                 "-I", str(ROOT / "tests" / "epaper_host" / "stubs"),
                  str(ROOT / "tests" / "startblock_host" / "startblock.cpp"), "-o", str(exe)],
                 capture_output=True, text=True,
             )
@@ -43,8 +44,14 @@ class StartblockTest(unittest.TestCase):
         handler = self.source.split("p.option == 0x8E", 1)[1].split("unknown", 1)[0].split("#endif", 1)[0]
         self.assertNotIn("ESP.restart", handler)
         self.assertNotIn("doReboot", handler)  # would not wait for the answer to the host
-        self.assertLess(handler.index("startblockDisplay ="), handler.index("serializeConfigToFS()"))
+        self.assertLess(handler.index("startblockDisplay.set("), handler.index("serializeConfigToFS()"))
         self.assertLess(handler.index("serializeConfigToFS()"), handler.index("rfRestart.request("))
+
+    def test_the_display_is_known_before_anything_can_stop_the_start(self) -> None:
+        setup = self.source.split("void UsermodRaceLink::setup()", 1)[1].split("\n}", 1)[0]
+        load = setup.index("if (startblockDisplay.load()) configNeedsWrite = true;")
+        self.assertLess(load, setup.index("return;"))
+        self.assertLess(load, setup.index("beginStartblock();"))
 
     def test_the_status_reports_what_runs_and_not_what_is_set(self) -> None:
         status = self.source.split("void UsermodRaceLink::sendStatusReplyTo", 1)[1].split("\n}", 1)[0]

@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <Preferences.h>
 
 // What makes a node a start block: it shows the pilots of a heat on a display.
 //
@@ -15,7 +16,7 @@
 // The Heltec Wireless Paper (device type 51) has its display built in and is always
 // a start block. Its firmware has RACELINK_STARTBLOCK_FIXED.
 //
-// No WLED or Arduino dependency, so tests/test_startblock.py can run it.
+// No WLED dependency, so tests/test_startblock.py can run it.
 namespace RaceLinkStartblock {
 
 // The numbers are in cfg.json, in OPC_CONFIG option 0x8E and in the host. Never
@@ -40,6 +41,61 @@ inline Display fromConfig(int saved, bool hadSlots) {
   if (known(saved)) return (Display)saved;
   return saved < 0 && hadSlots ? DISPLAY_EPAPER_37 : DISPLAY_OFF;
 }
+
+// The display that is set.
+//
+// It belongs to the device and not to its cfg.json: the host can put the file of one
+// node on many others, and a factory reset of WLED deletes it. Up to 1.0 a start block
+// had a firmware of its own and stayed one through both. So the node keeps the display
+// in NVS, which neither of them touches, like the radio channel. cfg.json shows it, and
+// is asked only by a node that has nothing in NVS yet.
+class Setting {
+public:
+  operator Display() const { return display; }
+
+  // cfg.json was read, at the start or because somebody saved the settings page.
+  // True if the node has to restart for it.
+  bool read(int saved, bool hadSlots) {
+    if (loaded) return known(saved) && set((Display)saved);  // a file without the setting changes nothing
+    display = fromConfig(saved, hadSlots);
+    return false;
+  }
+
+  // In setup(), after cfg.json. True if cfg.json says something else and has to be written.
+  bool load() {
+    const Display file = display;
+    int stored = -1;
+    Preferences prefs;
+    if (prefs.begin(NAMESPACE, /*readOnly=*/true)) {
+      if (prefs.isKey(KEY)) stored = prefs.getUChar(KEY);
+      prefs.end();
+    }
+    if (known(stored)) display = (Display)stored; else store();
+    loaded = true;
+    return display != file;
+  }
+
+  // Counts from the next start on. True if it is another one than before.
+  bool set(Display wanted) {
+    if (wanted == display) return false;
+    display = wanted;
+    store();
+    return true;
+  }
+
+private:
+  static constexpr const char* NAMESPACE = "rl_startblock";  // 15 characters at most
+  static constexpr const char* KEY = "display";
+  Display display = DISPLAY_OFF;
+  bool loaded = false;
+
+  void store() {
+    Preferences prefs;
+    if (!prefs.begin(NAMESPACE, /*readOnly=*/false)) return;
+    prefs.putUChar(KEY, display);
+    prefs.end();
+  }
+};
 
 inline const char* name(Display display) {
   switch (display) {

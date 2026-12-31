@@ -708,7 +708,7 @@ private:
     #if defined(RACELINK_STARTBLOCK_FIXED)
       RaceLinkStartblock::Display startblockDisplay = RaceLinkStartblock::DISPLAY_BUILT_IN;
     #else
-      RaceLinkStartblock::Display startblockDisplay = RaceLinkStartblock::DISPLAY_OFF;
+      RaceLinkStartblock::Setting startblockDisplay;
     #endif
     RaceLinkStartblock::Display startblockRunning = RaceLinkStartblock::DISPLAY_OFF;
     const char* startblockProblem = nullptr;  // why it could not start
