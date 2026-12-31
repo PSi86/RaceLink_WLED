@@ -262,7 +262,7 @@ class NamingTests(unittest.TestCase):
         # flasher's data/devices.json already agree on. Abbreviating it here
         # would introduce a fourth spelling, and an abbreviation rule is what
         # starts colliding the day a target is added.
-        for env in ("RaceLink_Node_v3_s2_llcc68_epaper", "WirelessStickV3-ESP32S3"):
+        for env in ("RaceLink_Node_v3_s2_llcc68", "WirelessStickV3-ESP32S3"):
             with self.subTest(env=env):
                 name = artifact_name(version="0.1.9", env=env, kind=APP_KIND)
                 self.assertTrue(name.startswith(f"{env}-"))

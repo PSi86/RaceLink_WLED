@@ -29,6 +29,7 @@ extern "C" {
   #define DEV_TYPE 10 // WLED Device type for RaceLink
 #endif
 #include "racelink_power.h"  // goes by DEV_TYPE
+#include "racelink_startblock.h"
 
 // AdvancedFields: parsed body of an OPC_CONTROL packet (variable-length wire
 // format described near P_Control in racelink_proto.h). fieldMask/extMask
@@ -160,6 +161,8 @@ enum GateStatusCfgFlags : uint8_t {
   RACELINK_CFG_MAC_FILTER_ENABLED  = 1u << 0,
   RACELINK_CFG_MAC_FILTER_PERSIST  = 1u << 1,
   RACELINK_CFG_AP_ACTIVE           = 1u << 2,
+  RACELINK_CFG_STARTBLOCK          = 1u << 3,  // works as a start block, see racelink_startblock.h
+  RACELINK_CFG_STARTBLOCK_FAULT    = 1u << 4,  // ... but its display does not work
 };
 
 // README WLAN Behaviour in WLED
@@ -233,14 +236,16 @@ enum GateStatusCfgFlags : uint8_t {
   #endif
 #endif
 
-// ------------ RaceLink Startblock device class ------------
-// DEV_TYPE 50 (v3 e-paper node) and 51 (v6 Heltec Wireless Paper) are both
-// "Startblock" devices: they expose the pilot-slot config (numberOfSlots /
-// firstSlot), filter incoming per-slot data, and render the per-slot e-paper
-// layout. Gate all of that on RACELINK_STARTBLOCK so adding another Startblock
-// board stays a one-line change here.
-#if (DEV_TYPE == 50) || (DEV_TYPE == 51)
+// ------------ Start block ------------
+// Every firmware that can drive a display has the function, and it is a setting
+// whether a node uses it (racelink_startblock.h). The Heltec Wireless Paper (51)
+// is one always. DEV_TYPE 50 was the start block on the v3 board before 1.1.0,
+// with a firmware of its own. Its number must not be used again.
+#ifdef RACELINK_EPAPER
   #define RACELINK_STARTBLOCK 1
+#endif
+#if DEV_TYPE == 51
+  #define RACELINK_STARTBLOCK_FIXED 1
 #endif
 
 // ------------ RaceLink RaceLink defaults (EU868) ------------
@@ -699,6 +704,19 @@ private:
   #if defined(RACELINK_STARTBLOCK)
     uint8_t numberOfSlots = 1;
     uint8_t firstSlot = 1;
+    // What is set, and what this node was started with. They differ only until
+    // the restart that follows a change.
+    #if defined(RACELINK_STARTBLOCK_FIXED)
+      RaceLinkStartblock::Display startblockDisplay = RaceLinkStartblock::DISPLAY_BUILT_IN;
+    #else
+      RaceLinkStartblock::Display startblockDisplay = RaceLinkStartblock::DISPLAY_OFF;
+    #endif
+    RaceLinkStartblock::Display startblockRunning = RaceLinkStartblock::DISPLAY_OFF;
+    bool startblockPinsTaken = false;
+    bool startblockDrawing = false;  // the display has its pins and its memory
+    bool isStartblock() const { return startblockRunning != RaceLinkStartblock::DISPLAY_OFF; }
+    void beginStartblock();
+    const char* startblockFault() const;  // nullptr if the display works
   #endif
 
   // ===== Debug/Diag =====
@@ -746,7 +764,7 @@ private:
   // the channel is not one this board may use.
   bool applyChannelFromSettings(uint8_t regionIndex, uint8_t channelId);
 
-  // Restart after an OPC_RF_CONFIG, once its ACK has left the radio.
+  // Restart after a command that needs one, once its ACK has left the radio.
   RaceLinkDeferredRestart::DeferredRestart rfRestart;
 
   // Set by applySeededLedConfig() once it has asked WLED to rebuild its

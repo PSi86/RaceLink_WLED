@@ -2,13 +2,14 @@
 
 #include "racelink_epaper.h"
 #include <SPI.h>
+#include <new>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 
-// base class GxEPD2_GFX can be used to pass references or pointers to the display instance as parameter, uses ~1.2k more code
-#define ENABLE_GxEPD2_GFX 0
+// The common base class of all panels: which one it is, is known at runtime only.
+#define ENABLE_GxEPD2_GFX 1
 #include <GxEPD2_BW.h>
 
 // Fonts (Adafruit GFX fonts)
@@ -16,14 +17,6 @@
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <Fonts/FreeMonoBold9pt7b.h>
-
-// Pin assignments are now runtime parameters supplied via epaperInit().
-// The old compile-time defines (RACELINK_EPAPER_MOSI etc.) live in
-// racelink_wled.h as defaults that seed the UsermodRaceLink::epd* members.
-// At static-init time we instantiate the GxEPD2 display with -1 placeholder
-// pins (safe — GxEPD2_EPD's constructor only stores pin numbers, no GPIO
-// activation happens until display.init() runs). The worker task writes
-// the real pin numbers via display.epd2.setPins() before calling init().
 
 // -----------------------------
 // Deferred refresh behavior
@@ -54,6 +47,11 @@
 // Force a full refresh if no full refresh happened within this interval (6 min).
 #ifndef RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS
   #define RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS 360000
+#endif
+
+// A panel that did not answer is asked again after this time.
+#ifndef RACELINK_EPAPER_RETRY_MS
+  #define RACELINK_EPAPER_RETRY_MS 30000
 #endif
 
 // Optional periodic maintenance refresh (disabled by default).
@@ -88,37 +86,22 @@ static SPIClass epdSPI(HSPI);
 static SPIClass epdSPI;
 #endif
 
-/* 2.9'' EPD Module (B/W), DEPG0290BS 128x296, SSD1680
-GxEPD2_290_BS.h, GxEPD2_290_BS.cpp: no changes */
-// (legacy alternative panel reference — left here as a guide if the
-// hardware ever switches back; keep in sync with the configurable wrapper
-// pattern below if uncommented.)
-
-
-// GxEPD2_EPD's _cs/_dc/_rst/_busy are protected: derive a thin wrapper that
-// inherits the constructor and exposes a setPins() method so we can apply
-// runtime-configured pin numbers before display.init() is called. This avoids
-// reaching into protected members via static_cast tricks (which would be UB).
-//
-// The concrete panel class is selected at compile time. Heltec ships the
+// A board with a built-in panel names it in its build profile. Heltec ships the
 // Wireless Paper with TWO different 2.13" 250x122 panels (the factory firmware
 // auto-detects); pick the one matching the board:
 //   - RACELINK_EPAPER_PANEL_E0213A367 -> GxEPD2_213_E0213A367 (controller SSD1682).
 //   - RACELINK_EPAPER_PANEL_FC1        -> GxEPD2_213_FC1 (Fitipower JD79656,
 //     panel LCMEN2R13EFC1).
-//   - default                          -> GxEPD2_370_GDEY037T03 (3.7" 240x416, UC8253).
-// The two 2.13" classes live ONLY in the Meshtastic GxEPD2 fork (pinned by the
-// build profile's lib_deps). Their constructors take an extra SPIClass& (passed
-// here as the already-declared static epdSPI), and their GxEPD2_EPD base predates
-// selectSPI() and needs initial=true on the cold init -- both keyed off
-// RACELINK_EPAPER_FORK_PANEL (see the worker init below). All panels derive from
-// GxEPD2_EPD, so the setPins() pattern and the render flow are identical.
+// The two classes live ONLY in the Meshtastic GxEPD2 fork (pinned by the build
+// profile's lib_deps), which does not have the panels below. Their constructors
+// take an extra SPIClass&, and their GxEPD2_EPD base predates selectSPI() and
+// needs initial=true on the cold init.
+//
+// All other boards have the panels of RaceLinkStartblock::Display in one firmware.
 #if defined(RACELINK_EPAPER_PANEL_E0213A367)
-  #define RACELINK_EPAPER_BASE_PANEL GxEPD2_213_E0213A367
-  #define RACELINK_EPAPER_FORK_PANEL 1
+  #define RACELINK_EPAPER_FORK_PANEL GxEPD2_213_E0213A367
 #elif defined(RACELINK_EPAPER_PANEL_FC1)
-  #define RACELINK_EPAPER_BASE_PANEL GxEPD2_213_FC1
-  #define RACELINK_EPAPER_FORK_PANEL 1
+  #define RACELINK_EPAPER_FORK_PANEL GxEPD2_213_FC1
 #else
   // The driver of the 3.7" panel (GDEY037T03, controller UC8253) has two fast
   // refreshes, which leave a dirty picture on the start blocks. The partial one
@@ -154,37 +137,23 @@ GxEPD2_290_BS.h, GxEPD2_290_BS.cpp: no changes */
   private:
     static const uint16_t NORMAL_REFRESH_MS = 3000; // only used if no BUSY pin is wired
   };
-  #define RACELINK_EPAPER_BASE_PANEL GDEY037T03_NormalWaveform
+
+  // The driver of the 2.9" panel (DEPG0290BS, controller SSD1680) is used as it is.
+  // Its full refresh takes about 4 s with the waveform the controller picks itself.
 #endif
 
-class GxEPD2_Panel_Configurable : public RACELINK_EPAPER_BASE_PANEL
+// Holds the picture, so it exists only on a node that has been told to show one.
+static GxEPD2_GFX* display = nullptr;
+
+// The level of the BUSY line of a panel that has nothing to do, -1 if it is not
+// checked. The two panels differ, which is what tells one from the other.
+static int8_t g_epdIdleLevel = -1;
+
+template <typename Panel, typename... Bus>
+static GxEPD2_GFX* newDisplay(int8_t cs, int8_t dc, int8_t rst, int8_t busy, Bus&... bus)
 {
-public:
-  using RACELINK_EPAPER_BASE_PANEL::RACELINK_EPAPER_BASE_PANEL;   // inherit constructors
-  void setPins(int16_t cs, int16_t dc, int16_t rst, int16_t busy)
-  {
-    _cs   = cs;
-    _dc   = dc;
-    _rst  = rst;
-    _busy = busy;
-  }
-};
-
-// Instantiate with -1 placeholder pins. The real pin numbers are written by
-// epaperInit() into display.epd2.setPins() *before* the worker task calls
-// display.init(); this is safe because GxEPD2_EPD's constructor only stores
-// the pin numbers — no pinMode / digitalWrite happens until init() runs. The
-// fork panels additionally require an SPIClass& at construction (epdSPI, which
-// is a static declared above this point, so it is fully constructed first).
-#if defined(RACELINK_EPAPER_FORK_PANEL)
-static GxEPD2_BW<GxEPD2_Panel_Configurable, GxEPD2_Panel_Configurable::HEIGHT> display(
- GxEPD2_Panel_Configurable(/*CS=*/ -1, /*DC=*/ -1, /*RES=*/ -1, /*BUSY=*/ -1, epdSPI)
-);
-#else
-static GxEPD2_BW<GxEPD2_Panel_Configurable, GxEPD2_Panel_Configurable::HEIGHT> display(
- GxEPD2_Panel_Configurable(/*CS=*/ -1, /*DC=*/ -1, /*RES=*/ -1, /*BUSY=*/ -1)
-);
-#endif
+  return new (std::nothrow) GxEPD2_BW<Panel, Panel::HEIGHT>(Panel(cs, dc, rst, busy, bus...));
+}
 
 // -----------------------------
 // State
@@ -197,8 +166,9 @@ static char g_label[8][3];   // max 2 chars + NUL
 // Cross-thread status flags. `volatile` because the writer and reader live on
 // different FreeRTOS tasks (and on S3, different cores).
 static volatile bool g_initialized = false; // worker sets after first init+render; main reads in service_epaper
+static volatile bool g_panelAnswers = true;  // worker writes before every picture; main reads
 static bool g_hibernated = false;            // worker-only state
-static bool g_hasPilotData = false;          // main-only state
+static volatile bool g_hasPilotData = false; // main writes; worker reads
 
 // Deferred-refresh bookkeeping (main-thread-only).
 static bool g_refreshPending = false;
@@ -217,7 +187,7 @@ static TaskHandle_t      g_epdTaskHandle = nullptr;
 static SemaphoreHandle_t g_epdWake       = nullptr; // binary, given by main, taken by worker
 static SemaphoreHandle_t g_epdDataMutex  = nullptr; // protects g_nick / g_label / g_numPilots
 
-static volatile bool g_epdReqInit    = false; // request: run SPI begin + display.init + start screen
+static volatile bool g_epdReqInit    = false; // request: run SPI begin + display->init + start screen
 static volatile bool g_epdReqRefresh = false; // request: re-render with current snapshot
 static volatile bool g_epdReqFull    = false; // refresh kind selected by main at dispatch time
 static volatile bool g_epdBusy       = false; // worker is currently mid-init or mid-render
@@ -272,8 +242,8 @@ static const GFXfont* pickFontFit(const char* txt, uint16_t maxWidth, uint16_t m
 
   for (auto f : fonts)
   {
-    display.setFont(f);
-    display.getTextBounds(txt, 0, 0, &tbx, &tby, &tbw, &tbh);
+    display->setFont(f);
+    display->getTextBounds(txt, 0, 0, &tbx, &tby, &tbw, &tbh);
     if (tbw <= maxWidth && tbh <= maxHeight) return f;
   }
   return &FreeMonoBold9pt7b;
@@ -294,8 +264,8 @@ static const GFXfont* pickLabelFont(uint16_t rowHeight)
 
   for (auto f : fonts)
   {
-    display.setFont(f);
-    display.getTextBounds(sample, 0, 0, &tbx, &tby, &tbw, &tbh);
+    display->setFont(f);
+    display->getTextBounds(sample, 0, 0, &tbx, &tby, &tbw, &tbh);
     if (tbh + 6 <= rowHeight) return f;
   }
   return &FreeMonoBold9pt7b;
@@ -303,10 +273,10 @@ static const GFXfont* pickLabelFont(uint16_t rowHeight)
 
 static uint16_t computeBarWidth(const GFXfont* labelFont, uint16_t displayW)
 {
-  display.setFont(labelFont);
+  display->setFont(labelFont);
   int16_t tbx, tby;
   uint16_t tbw, tbh;
-  display.getTextBounds("WW", 0, 0, &tbx, &tby, &tbw, &tbh);
+  display->getTextBounds("WW", 0, 0, &tbx, &tby, &tbw, &tbh);
 
   const uint16_t padX = 6;
   uint16_t barW = tbw + 2 * padX;
@@ -318,18 +288,18 @@ static uint16_t computeBarWidth(const GFXfont* labelFont, uint16_t displayW)
 
 static void drawCenteredText(const char* txt, const GFXfont* font, int16_t areaX, int16_t areaY, uint16_t areaW, uint16_t areaH, uint16_t color)
 {
-  display.setFont(font);
-  display.setTextColor(color);
+  display->setFont(font);
+  display->setTextColor(color);
 
   int16_t tbx, tby;
   uint16_t tbw, tbh;
-  display.getTextBounds(txt, 0, 0, &tbx, &tby, &tbw, &tbh);
+  display->getTextBounds(txt, 0, 0, &tbx, &tby, &tbw, &tbh);
 
   int16_t x = areaX + int16_t((areaW - tbw) / 2) - tbx;
   int16_t y = areaY + int16_t(areaH / 2) - int16_t(tbh / 2) - tby;
 
-  display.setCursor(x, y);
-  display.print(txt);
+  display->setCursor(x, y);
+  display->print(txt);
 }
 
 // -----------------------------
@@ -340,15 +310,15 @@ static void drawCenteredText(const char* txt, const GFXfont* font, int16_t areaX
 // the picture mid-render.
 static void renderStartScreen()
 {
-  display.setRotation(1); // landscape
-  const uint16_t W = display.width();
-  const uint16_t H = display.height();
+  display->setRotation(1); // landscape
+  const uint16_t W = display->width();
+  const uint16_t H = display->height();
 
-  display.setFullWindow();
-  display.firstPage();
+  display->setFullWindow();
+  display->firstPage();
   do
   {
-    display.fillScreen(GxEPD_WHITE);
+    display->fillScreen(GxEPD_WHITE);
 
     drawCenteredText("RaceLink Startblock", pickFontFit("RaceLink Startblock", W - 8, 30),
                      0, 0, W, H / 2, GxEPD_BLACK);
@@ -356,20 +326,20 @@ static void renderStartScreen()
     drawCenteredText(WLED_RELEASE_NAME, pickFontFit(WLED_RELEASE_NAME, W - 8, (H / 3) - 4),
                      0, H / 2, W, H / 2, GxEPD_BLACK);
   }
-  while (display.nextPage());
+  while (display->nextPage());
 }
 
 static void renderLayout1(bool fullRefresh, const char* nickUpper, const char* labelUpper)
 {
-  display.setRotation(1);
-  const uint16_t W = display.width();
-  const uint16_t H = display.height();
+  display->setRotation(1);
+  const uint16_t W = display->width();
+  const uint16_t H = display->height();
 
   const GFXfont* labelFont = &FreeSansBold24pt7b;
   {
     int16_t tbx, tby; uint16_t tbw, tbh;
-    display.setFont(labelFont);
-    display.getTextBounds("WW", 0, 0, &tbx, &tby, &tbw, &tbh);
+    display->setFont(labelFont);
+    display->getTextBounds("WW", 0, 0, &tbx, &tby, &tbw, &tbh);
     if (tbh + 10 > H) labelFont = &FreeSansBold18pt7b;
   }
 
@@ -383,46 +353,46 @@ static void renderLayout1(bool fullRefresh, const char* nickUpper, const char* l
 
   const GFXfont* nickFont = pickFontFit(nickUpper, nickMaxW, nickMaxH);
 
-  if (fullRefresh) display.setFullWindow();
-  else display.setPartialWindow(0, 0, W, H);
-  display.firstPage();
+  if (fullRefresh) display->setFullWindow();
+  else display->setPartialWindow(0, 0, W, H);
+  display->firstPage();
   do
   {
-    display.fillScreen(GxEPD_WHITE);
-    display.fillRect(barX, 0, barW, H, GxEPD_BLACK);
+    display->fillScreen(GxEPD_WHITE);
+    display->fillRect(barX, 0, barW, H, GxEPD_BLACK);
 
     // nickname
-    display.setFont(nickFont);
-    display.setTextColor(GxEPD_BLACK);
+    display->setFont(nickFont);
+    display->setTextColor(GxEPD_BLACK);
 
     int16_t tbx, tby; uint16_t tbw, tbh;
-    display.getTextBounds(nickUpper, 0, 0, &tbx, &tby, &tbw, &tbh);
+    display->getTextBounds(nickUpper, 0, 0, &tbx, &tby, &tbw, &tbh);
 
     int16_t nickX = int16_t(leftPadX) - tbx;
     int16_t nickY = int16_t(H / 2) - int16_t(tbh / 2) - tby;
 
-    display.setCursor(nickX, nickY);
-    display.print(nickUpper);
+    display->setCursor(nickX, nickY);
+    display->print(nickUpper);
 
     // label
-    display.setFont(labelFont);
-    display.setTextColor(GxEPD_WHITE);
+    display->setFont(labelFont);
+    display->setTextColor(GxEPD_WHITE);
 
-    display.getTextBounds(labelUpper, 0, 0, &tbx, &tby, &tbw, &tbh);
+    display->getTextBounds(labelUpper, 0, 0, &tbx, &tby, &tbw, &tbh);
     int16_t rX = int16_t(barX) + int16_t((barW - tbw) / 2) - tbx;
     int16_t rY = int16_t(H / 2) - int16_t(tbh / 2) - tby;
 
-    display.setCursor(rX, rY);
-    display.print(labelUpper);
+    display->setCursor(rX, rY);
+    display->print(labelUpper);
   }
-  while (display.nextPage());
+  while (display->nextPage());
 }
 
 static void renderLayoutMulti(bool fullRefresh, uint8_t n, const char nick[8][21], const char lbl[8][3])
 {
-  display.setRotation(1);
-  const uint16_t W = display.width();
-  const uint16_t H = display.height();
+  display->setRotation(1);
+  const uint16_t W = display->width();
+  const uint16_t H = display->height();
 
   if (n < 1) n = 1;
   if (n > 8) n = 8;
@@ -437,49 +407,49 @@ static void renderLayoutMulti(bool fullRefresh, uint8_t n, const char nick[8][21
   const uint16_t nickMaxW = (leftW > (2 * leftPadX)) ? (leftW - 2 * leftPadX) : leftW;
   const uint16_t nickMaxH = rowH - 6;
 
-  if (fullRefresh) display.setFullWindow();
-  else display.setPartialWindow(0, 0, W, H);
-  display.firstPage();
+  if (fullRefresh) display->setFullWindow();
+  else display->setPartialWindow(0, 0, W, H);
+  display->firstPage();
   do
   {
-    display.fillScreen(GxEPD_WHITE);
+    display->fillScreen(GxEPD_WHITE);
 
     for (uint8_t i = 0; i < n; i++)
     {
       const uint16_t y0 = uint16_t(i) * rowH;
-      if (i > 0) display.drawLine(0, y0, W - 1, y0, GxEPD_BLACK);
+      if (i > 0) display->drawLine(0, y0, W - 1, y0, GxEPD_BLACK);
 
-      display.fillRect(barX, y0, barW, rowH, GxEPD_BLACK);
+      display->fillRect(barX, y0, barW, rowH, GxEPD_BLACK);
 
       // nickname
       const char* nickUpper = nick[i];
       const GFXfont* nickFont = pickFontFit(nickUpper, nickMaxW, nickMaxH);
 
-      display.setFont(nickFont);
-      display.setTextColor(GxEPD_BLACK);
+      display->setFont(nickFont);
+      display->setTextColor(GxEPD_BLACK);
 
       int16_t tbx, tby; uint16_t tbw, tbh;
-      display.getTextBounds(nickUpper, 0, 0, &tbx, &tby, &tbw, &tbh);
+      display->getTextBounds(nickUpper, 0, 0, &tbx, &tby, &tbw, &tbh);
 
       int16_t nickX = int16_t(leftPadX) - tbx;
       int16_t nickY = int16_t(y0 + rowH / 2) - int16_t(tbh / 2) - tby;
 
-      display.setCursor(nickX, nickY);
-      display.print(nickUpper);
+      display->setCursor(nickX, nickY);
+      display->print(nickUpper);
 
       // label
-      display.setFont(labelFont);
-      display.setTextColor(GxEPD_WHITE);
+      display->setFont(labelFont);
+      display->setTextColor(GxEPD_WHITE);
 
-      display.getTextBounds(lbl[i], 0, 0, &tbx, &tby, &tbw, &tbh);
+      display->getTextBounds(lbl[i], 0, 0, &tbx, &tby, &tbw, &tbh);
       int16_t rX = int16_t(barX) + int16_t((barW - tbw) / 2) - tbx;
       int16_t rY = int16_t(y0 + rowH / 2) - int16_t(tbh / 2) - tby;
 
-      display.setCursor(rX, rY);
-      display.print(lbl[i]);
+      display->setCursor(rX, rY);
+      display->print(lbl[i]);
     }
   }
-  while (display.nextPage());
+  while (display->nextPage());
 }
 
 static void renderAll(bool fullRefresh, uint8_t n, const char nick[8][21], const char lbl[8][3])
@@ -488,20 +458,68 @@ static void renderAll(bool fullRefresh, uint8_t n, const char nick[8][21], const
   else        renderLayoutMulti(fullRefresh, n, nick, lbl);
 }
 
-static void wakeIfNeeded()
+// Whether the panel that was set is connected.
+//
+// Commands go one way, so a node could draw for ever without a panel and never
+// notice. But a panel drives its BUSY line. Without one the line follows the pull
+// resistor of the ESP32, and the other panel rests at the opposite level. But as
+// long as that one is busy after the reset it looks like this one at rest, so the
+// line is read late and has to keep its level.
+static bool panelAnswers()
 {
-  if (!g_initialized) return;
-  if (!g_hibernated) return;
+  if (g_epdIdleLevel < 0 || g_epdBusy_pin < 0 || g_epdRst < 0) return true; // nobody can tell
 
-  // Wake the panel without a full reset sequence
-  display.init(115200, false, 50, false);
+  pinMode(g_epdRst, OUTPUT);
+  digitalWrite(g_epdRst, HIGH);
+  delay(10);
+  digitalWrite(g_epdRst, LOW);
+  delay(20);
+  digitalWrite(g_epdRst, HIGH);
+  delay(300);
+
+  const uint32_t start = millis();
+  uint8_t steady = 0;
+  while (steady < 50 && (uint32_t)(millis() - start) < 1000)
+  {
+    pinMode(g_epdBusy_pin, INPUT_PULLUP);
+    delay(1);
+    const int up = digitalRead(g_epdBusy_pin);
+    pinMode(g_epdBusy_pin, INPUT_PULLDOWN);
+    delay(1);
+    const int down = digitalRead(g_epdBusy_pin);
+    steady = (up == g_epdIdleLevel && down == g_epdIdleLevel) ? steady + 1 : 0;
+  }
+  pinMode(g_epdBusy_pin, INPUT);
+  return steady >= 50;
+}
+
+// Gets the panel ready for a picture. False if there is none.
+static bool wakePanel(bool cold)
+{
+  if (!cold && !g_hibernated && g_panelAnswers) return true;
+
+  g_panelAnswers = panelAnswers();
+  if (!g_panelAnswers) return false;
+
+  #if defined(RACELINK_EPAPER_FORK_PANEL)
+    // Cold power-up MUST use initial=true: in GxEPD2, init() only runs the
+    // pin setup + hardware _reset() when initial==true. With initial=false
+    // the panel is never reset, so its soft-reset BUSY never releases
+    // (6 s timeout per op, blank panel). This mirrors Meshtastic's
+    // adafruitDisplay->init() (initial defaults to true). After the deep
+    // sleep initial=false is enough.
+    display->init(115200, /*initial=*/cold, 50, false);
+  #else
+    display->init(115200, false, 50, false);
+  #endif
   g_hibernated = false;
+  return true;
 }
 
 static void maybeHibernate()
 {
 #if RACELINK_EPAPER_USE_HIBERNATE
-  display.hibernate();
+  display->hibernate();
   g_hibernated = true;
 #else
   g_hibernated = false;
@@ -533,38 +551,19 @@ static void epaperTask(void* /*arg*/)
       g_epdReqInit = false;
       g_epdBusy = true;
 
-      // Apply runtime-configured pins to the GxEPD2 display before init().
-      // Constructor pins were -1 sentinels; setPins() updates the protected
-      // _cs/_dc/_rst/_busy members so display.init() will pinMode the right
-      // GPIOs.
-      display.epd2.setPins(g_epdCs, g_epdDc, g_epdRst, g_epdBusy_pin);
-
       epdSPI.begin(g_epdSck, g_epdMiso, g_epdMosi, g_epdCs);
-      #if defined(RACELINK_EPAPER_FORK_PANEL)
-        // The 2.13" fork panels (FC1 / E0213A367) sit on a GxEPD2 1.3.x base that
-        // predates GxEPD2_EPD::selectSPI(); they bind the SPI bus + settings via
-        // the constructor instead (we passed epdSPI above), so the begun bus is
-        // already wired up — nothing to select here.
-        //
-        // Cold power-up MUST use initial=true: in GxEPD2, init() only runs the
-        // pin setup + hardware _reset() when initial==true. With initial=false
-        // the panel is never reset, so its soft-reset BUSY never releases
-        // (6 s timeout per op, blank panel). This mirrors Meshtastic's
-        // adafruitDisplay->init() (initial defaults to true). The post-hibernate
-        // wake in wakeIfNeeded() keeps initial=false (no reset needed).
-        display.init(115200, /*initial=*/true, 50, false);
-      #else
-        display.epd2.selectSPI(epdSPI, SPISettings(4000000, MSBFIRST, SPI_MODE0));
-        display.init(115200, false, 50, false); // existing GDEY037T03 behavior (reset duration 50)
+      #if !defined(RACELINK_EPAPER_FORK_PANEL)
+        display->epd2.selectSPI(epdSPI, SPISettings(4000000, MSBFIRST, SPI_MODE0));
       #endif
-      g_hibernated = false;
-
-      renderStartScreen();
+      if (wakePanel(/*cold=*/true))
+      {
+        renderStartScreen();
+        maybeHibernate();
+      }
       const uint32_t now = millis();
       g_lastRefreshMs = now;
       g_lastFullRefreshMs = now;
       g_partialRefreshCount = 0;
-      maybeHibernate();
 
       g_initialized = true; // gate must close only after the panel has shown the boot screen
       g_epdBusy = false;
@@ -575,6 +574,7 @@ static void epaperTask(void* /*arg*/)
       g_epdReqRefresh = false;
       g_epdBusy = true;
       const bool full = g_epdReqFull;
+      const bool pilots = g_hasPilotData;
 
       // Snapshot pilot data under the mutex so the main thread can keep updating g_nick/g_label freely.
       uint8_t n = 1;
@@ -595,9 +595,12 @@ static void epaperTask(void* /*arg*/)
         memcpy(lbl,  g_label, sizeof(lbl));
       }
 
-      wakeIfNeeded();
-      renderAll(full, n, nick, lbl);
-      maybeHibernate();
+      if (wakePanel(/*cold=*/false))
+      {
+        if (pilots) renderAll(full, n, nick, lbl);
+        else        renderStartScreen(); // it was not there when the node started
+        maybeHibernate();
+      }
 
       const uint32_t now = millis();
       g_lastRefreshMs = now;
@@ -619,13 +622,28 @@ static void epaperTask(void* /*arg*/)
 // -----------------------------
 // Public API (non-blocking)
 // -----------------------------
-void epaperInit(int8_t mosi, int8_t sck, int8_t miso,
-                int8_t cs,   int8_t dc,  int8_t rst, int8_t busy)
+bool epaperInit(RaceLinkStartblock::Display kind, int8_t mosi, int8_t sck, int8_t miso,
+                int8_t cs, int8_t dc, int8_t rst, int8_t busy)
 {
-  // Stash the pin assignments for the worker task. setPins() runs on the
-  // worker before display.init(), so reading these from the main thread is
-  // safe — they're written here once and never change for the lifetime of
-  // the device (UI changes trigger a reboot).
+  if (display) return true;
+#if defined(RACELINK_EPAPER_FORK_PANEL)
+  (void)kind; // built in, and so not checked either
+  display = newDisplay<RACELINK_EPAPER_FORK_PANEL>(cs, dc, rst, busy, epdSPI);
+#else
+  if (kind == RaceLinkStartblock::DISPLAY_EPAPER_29)
+  {
+    display = newDisplay<GxEPD2_290_BS>(cs, dc, rst, busy);
+    g_epdIdleLevel = LOW;
+  }
+  else
+  {
+    display = newDisplay<GDEY037T03_NormalWaveform>(cs, dc, rst, busy);
+    g_epdIdleLevel = HIGH;
+  }
+#endif
+  if (!display) return false;
+
+  // Written once, before the worker starts. Changing a pin restarts the node.
   g_epdSck      = sck;
   g_epdMiso     = miso;
   g_epdMosi     = mosi;
@@ -649,6 +667,7 @@ void epaperInit(int8_t mosi, int8_t sck, int8_t miso,
   g_lastFullRefreshMs = 0;
   g_partialRefreshCount = 0;
   g_hibernated = false;
+  g_panelAnswers = true;
   g_initialized = false;
   g_epdBusy = false;
 
@@ -674,7 +693,10 @@ void epaperInit(int8_t mosi, int8_t sck, int8_t miso,
   // Tell the worker to do the heavy SPI/init/start-screen work, then return immediately.
   g_epdReqInit = true;
   if (g_epdWake) xSemaphoreGive(g_epdWake);
+  return g_epdTaskHandle != nullptr;
 }
+
+bool epaperAnswers() { return g_panelAnswers; }
 
 void setDisplayLayout(uint8_t numPilots)
 {
@@ -744,6 +766,17 @@ void service_epaper()
   if (g_epdBusy) return; // worker is still rendering; try again next tick
 
   const uint32_t now = millis();
+
+  if (!g_panelAnswers)
+  {
+    if ((uint32_t)(now - g_lastRefreshMs) < (uint32_t)RACELINK_EPAPER_RETRY_MS) return;
+    // Shows what it has missed. New data that waits is part of that.
+    g_refreshPending = false;
+    g_epdReqFull = true;
+    g_epdReqRefresh = true;
+    if (g_epdWake) xSemaphoreGive(g_epdWake);
+    return;
+  }
 
   const bool minOk = (uint32_t)(now - g_lastRefreshMs) >= (uint32_t)RACELINK_EPAPER_MIN_REFRESH_INTERVAL_MS;
   if (!minOk) return; // enforce minimum interval between refreshes to prevent issues on some panels when refreshing too frequently

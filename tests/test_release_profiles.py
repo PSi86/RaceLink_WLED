@@ -17,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 class ReadmeProfileListTests(unittest.TestCase):
     """The readme is where someone picks the profile for their board.
 
-    It listed four of the six shipping profiles for long enough that two
+    It listed four of six shipping profiles for long enough that two
     boards had no documented way to be built, while naming a `bak_` file as
     if it were one of them. A list maintained by hand drifts; this is what
     keeps it honest.
@@ -34,7 +34,7 @@ class ReadmeProfileListTests(unittest.TestCase):
     def test_no_profile_is_documented_that_a_release_does_not_build(self):
         # Naming one is fine -- the readme explains what the two extra files
         # are -- but not in the list of what a release ships.
-        shipping_list = self.readme.split("Six profiles are built")[1].split(
+        shipping_list = self.readme.split("Five profiles are built")[1].split(
             "SHIPPING_PROFILE_FILENAMES"
         )[0]
 
@@ -54,7 +54,6 @@ class ReleaseProfilesTests(unittest.TestCase):
             [
                 "RaceLink_Node_v1_c3_ct62.platformio_override.ini",
                 "RaceLink_Node_v3_s2_llcc68.platformio_override.ini",
-                "RaceLink_Node_v3_s2_llcc68_epaper.platformio_override.ini",
                 "RaceLink_Node_v4_s3_llcc68.platformio_override.ini",
                 "RaceLink_Node_v5_s3_eth.platformio_override.ini",
                 "RaceLink_Node_v6_s3_heltec_wpaper.platformio_override.ini",
@@ -75,14 +74,14 @@ class ReleaseProfilesTests(unittest.TestCase):
 
     def test_profile_environment_parser_returns_only_env_sections(self):
         environments = parse_profile_environments(
-            ROOT / "build_profiles" / "RaceLink_Node_v3_s2_llcc68_epaper.platformio_override.ini"
+            ROOT / "build_profiles" / "RaceLink_Node_v4_s3_llcc68.platformio_override.ini"
         )
 
         self.assertEqual(
             [env.name for env in environments],
-            ["RaceLink_Node_v3_s2_llcc68_epaper"],
+            ["RaceLink_Node_v4_s3_llcc68"],
         )
-        self.assertEqual(environments[0].release_name, "RaceLink_Node_V3_TYPE_50")
+        self.assertEqual(environments[0].release_name, "RaceLink_Node_V4_TYPE_12")
 
     def test_custom_usermods_are_rewritten_to_local_modules(self):
         source = (

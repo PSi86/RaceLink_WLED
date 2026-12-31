@@ -12,6 +12,7 @@ typedef uint8_t byte;
 #define INPUT 0
 #define OUTPUT 1
 #define INPUT_PULLUP 2
+#define INPUT_PULLDOWN 3
 #define MSBFIRST 1
 #define F(x) x
 #define pgm_read_byte(p) (*(const uint8_t*)(p))
@@ -19,7 +20,7 @@ typedef uint8_t byte;
 extern uint32_t g_now;
 void digitalWrite(int pin, int value);
 int digitalRead(int pin);
-inline void pinMode(int, int) {}
+void pinMode(int pin, int mode);
 inline uint32_t millis() { return g_now; }
 inline uint32_t micros() { return g_now * 1000u; }
 inline void delay(uint32_t ms) { g_now += ms; }

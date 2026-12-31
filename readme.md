@@ -79,7 +79,8 @@ RaceLink_WLED/
 ├─ racelink_track_fx.h      soft overlays in a pilot's colour during a race
 ├─ racelink_fade.h          dimming of whole groups by the host
 ├─ racelink_power.h         what the radio chip may send, by board
-├─ racelink_epaper.h/.cpp   optional e-paper display support
+├─ racelink_startblock.h    which display makes a node a start block
+├─ racelink_epaper.h/.cpp   the e-paper displays of a start block
 ├─ *_nvs.h                  persisted LED and radio configuration
 └─ readme.md
 ```
@@ -90,11 +91,10 @@ This layout combines the usermod source itself with the hardware-specific Platfo
 
 ## Supported hardware profiles
 
-Six profiles are built and published by every release:
+Five profiles are built and published by every release:
 
 - `RaceLink_Node_v1_c3_ct62.platformio_override.ini`
 - `RaceLink_Node_v3_s2_llcc68.platformio_override.ini`
-- `RaceLink_Node_v3_s2_llcc68_epaper.platformio_override.ini`
 - `RaceLink_Node_v4_s3_llcc68.platformio_override.ini`
 - `RaceLink_Node_v5_s3_eth.platformio_override.ini`
 - `RaceLink_Node_v6_s3_heltec_wpaper.platformio_override.ini`
@@ -110,6 +110,31 @@ Two more files in the directory are not shipping profiles:
   earlier revision of the v3 profile.
 
 These profiles contain the required compile-time configuration for the currently supported RaceLink node hardware.
+
+---
+
+## Start blocks
+
+A start block is a node with a display that shows the pilots of a heat. It is a
+function of the normal firmware for the boards Rev3 and Rev4, not a build of its own:
+connect one of the displays and name it in the device options of RaceLink Host, or on
+the WLED settings page under **Usermods → RaceLink → Startblock Display**. The node
+restarts and reports itself as a start block from then on. While the setting is
+**off**, the display code does not run and takes no memory for a picture.
+
+| Setting | Display |
+|---|---|
+| `e-paper 3.7"` | GDEY037T03, 240×416, controller UC8253 |
+| `e-paper 2.9"` | DEPG0290BS, 128×296, controller SSD1680 |
+
+The pins are in the build profile (`RACELINK_EPAPER_*`) and can be changed on the same
+settings page. If the display does not answer, the info page of WLED and the host say so.
+
+The Heltec Wireless Paper has its display built in and is always a start block.
+
+Up to version 1.0 the start block on the Rev3 board had a profile and a device type of its
+own (`RaceLink_Node_v3_s2_llcc68_epaper`, type 50). Such a node gets the normal Rev3
+firmware now, and stays a start block with the 3.7" display.
 
 ---
 
@@ -179,7 +204,6 @@ Depending on the selected profile, typical build commands may look like this:
 ```bash
 pio run -e RaceLink_Node_v1_c3_ct62
 pio run -e RaceLink_Node_v3_s2_llcc68
-pio run -e RaceLink_Node_v3_s2_llcc68_epaper
 pio run -e RaceLink_Node_v4_s3_llcc68
 ```
 

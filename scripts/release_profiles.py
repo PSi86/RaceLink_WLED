@@ -21,7 +21,6 @@ from scripts.release_staging import stage_environment
 SHIPPING_PROFILE_FILENAMES = (
     "RaceLink_Node_v1_c3_ct62.platformio_override.ini",
     "RaceLink_Node_v3_s2_llcc68.platformio_override.ini",
-    "RaceLink_Node_v3_s2_llcc68_epaper.platformio_override.ini",
     "RaceLink_Node_v4_s3_llcc68.platformio_override.ini",
     "RaceLink_Node_v5_s3_eth.platformio_override.ini",
     "RaceLink_Node_v6_s3_heltec_wpaper.platformio_override.ini",

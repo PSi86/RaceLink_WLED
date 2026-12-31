@@ -204,36 +204,8 @@ void UsermodRaceLink::setup() {
   // see serviceStartupIdentifyReplies(); this seed is never read on its own.
   startupIdentifyAtMs[1] = nowMs + STARTUP_IDENTIFY_FIRST_DELAY_MS + STARTUP_IDENTIFY_SECOND_DELAY_MS;
   
-  #ifdef RACELINK_EPAPER
-    {
-      #ifdef RACELINK_EPAPER_VEXT
-        // Power the e-ink rail before any SPI/init activity (Heltec Wireless Paper:
-        // Vext on GPIO 45, active LOW). Held for the lifetime of the device.
-        pinMode(RACELINK_EPAPER_VEXT, OUTPUT);
-        digitalWrite(RACELINK_EPAPER_VEXT, RACELINK_EPAPER_VEXT_ON);
-        PinManager::allocatePin(RACELINK_EPAPER_VEXT, true, PinOwner::UM_Unspecified);
-        delay(10); // let the e-ink supply settle before SPI init
-      #endif
-      const PinManagerPinType epdPins[] = {
-        { epdSck,  true  },
-        { epdMosi, true  },
-        { epdMiso, false },
-        { epdCs,   true  },
-        { epdDc,   true  },
-        { epdRst,  true  },
-        { epdBusy, false },
-      };
-      if (PinManager::allocateMultiplePins(epdPins,
-                                           sizeof(epdPins) / sizeof(epdPins[0]),
-                                           PinOwner::UM_Unspecified)) {
-        epaperInit(epdMosi, epdSck, epdMiso, epdCs, epdDc, epdRst, epdBusy);
-        #if defined(RACELINK_STARTBLOCK)
-          setDisplayLayout(numberOfSlots);
-        #endif
-      } else {
-        DEBUG_PRINTLN(F("[RaceLink] ePaper PinManager allocation failed — display disabled"));
-      }
-    }
+  #if defined(RACELINK_STARTBLOCK)
+    beginStartblock();
   #endif
 
   // Persistent boot color: rolled once on the very first boot (when cfg.json
@@ -280,6 +252,46 @@ void UsermodRaceLink::setup() {
   // may be acted on. See readFromConfig() for why the distinction matters.
   bootConfigDone = true;
 }
+
+#if defined(RACELINK_STARTBLOCK)
+void UsermodRaceLink::beginStartblock() {
+  startblockRunning = startblockDisplay;
+  if (!isStartblock()) return;
+
+  #ifdef RACELINK_EPAPER_VEXT
+    // Power the e-ink rail before any SPI/init activity (Heltec Wireless Paper:
+    // Vext on GPIO 45, active LOW). Held for the lifetime of the device.
+    pinMode(RACELINK_EPAPER_VEXT, OUTPUT);
+    digitalWrite(RACELINK_EPAPER_VEXT, RACELINK_EPAPER_VEXT_ON);
+    PinManager::allocatePin(RACELINK_EPAPER_VEXT, true, PinOwner::UM_Unspecified);
+    delay(10); // let the e-ink supply settle before SPI init
+  #endif
+  const PinManagerPinType epdPins[] = {
+    { epdSck,  true  },
+    { epdMosi, true  },
+    { epdMiso, false },
+    { epdCs,   true  },
+    { epdDc,   true  },
+    { epdRst,  true  },
+    { epdBusy, false },
+  };
+  if (!PinManager::allocateMultiplePins(epdPins, sizeof(epdPins) / sizeof(epdPins[0]),
+                                        PinOwner::UM_Unspecified)) {
+    startblockPinsTaken = true;
+    DEBUG_PRINTLN(F("[RaceLink] the pins of the start block display are in use"));
+    return;
+  }
+  setDisplayLayout(numberOfSlots);
+  startblockDrawing = epaperInit(startblockRunning, epdMosi, epdSck, epdMiso, epdCs, epdDc, epdRst, epdBusy);
+}
+
+const char* UsermodRaceLink::startblockFault() const {
+  if (startblockPinsTaken) return "its pins are in use";
+  if (!startblockDrawing)  return "not enough memory";
+  if (!epaperAnswers())    return "does not answer";
+  return nullptr;
+}
+#endif
 
 // ========= Loop =========
 void UsermodRaceLink::loop() {
@@ -344,8 +356,8 @@ void UsermodRaceLink::loop() {
       DEBUG_PRINTLN(F("[RaceLink] Battery UM data acquired"));
     }
   }
-  #ifdef RACELINK_EPAPER
-  service_epaper(); // e-paper display service
+  #if defined(RACELINK_STARTBLOCK)
+  if (startblockDrawing) service_epaper();
   #endif
 }
 
@@ -413,6 +425,16 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
     snprintf(line, sizeof(line), RACELINK_AMPLIFIER_DB ? "%d dBm + amplifier (%d dBm set)" : "%d dBm",
              (int)racelinkChipPowerDbm(set), set);
     user.createNestedArray(F("RaceLink TX Power")).add(line);
+  }
+#endif
+
+#if defined(RACELINK_STARTBLOCK)
+  {
+    char line[56];
+    const char* fault = isStartblock() ? startblockFault() : nullptr;
+    snprintf(line, sizeof(line), "%s%s%s", RaceLinkStartblock::name(startblockRunning),
+             fault ? ": " : "", fault ? fault : "");
+    user.createNestedArray(F("RaceLink Startblock")).add(line);
   }
 #endif
 
@@ -614,6 +636,9 @@ void UsermodRaceLink::addToConfig(JsonObject& root) {
   top["macFilterPersist"] = macFilterPersist;  // default OFF
 
   #if defined(RACELINK_STARTBLOCK)
+    #if !defined(RACELINK_STARTBLOCK_FIXED)
+      top[F("Startblock Display")] = (uint8_t)startblockDisplay;
+    #endif
     top[F("Number of Slots (1-8)")] = numberOfSlots;
     top[F("First Slot (1-8)")] = firstSlot;
   #endif
@@ -801,8 +826,19 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
     getJsonValue(top[F("First Slot (1-8)")], first, 1);
     numberOfSlots = constrain(slots, (uint8_t)1, (uint8_t)8);
     firstSlot = constrain(first, (uint8_t)1, (uint8_t)8);
-    #ifdef RACELINK_EPAPER
-      setDisplayLayout(numberOfSlots);
+    if (startblockDrawing) setDisplayLayout(numberOfSlots);
+
+    #if !defined(RACELINK_STARTBLOCK_FIXED)
+    {
+      int saved = -1;
+      getJsonValue(top[F("Startblock Display")], saved);
+      const RaceLinkStartblock::Display wanted =
+        RaceLinkStartblock::fromConfig(saved, !top[F("Number of Slots (1-8)")].isNull());
+      // Written at once, so that what a node was before 1.1.0 is asked only once.
+      if (saved < 0) configNeedsWrite = true;
+      if (bootConfigDone && wanted != startblockDisplay) doReboot = true;
+      startblockDisplay = wanted;
+    }
     #endif
   #endif
 
@@ -897,11 +933,11 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
       getJsonValue(ep[F("RST")],  epdRst,  RACELINK_EPAPER_RST);
       getJsonValue(ep[F("BUSY")], epdBusy, RACELINK_EPAPER_BUSY);
     }
-    pinsChanged = pinsChanged ||
-                  (oldEpdSck  != epdSck)  || (oldEpdMiso != epdMiso) ||
-                  (oldEpdMosi != epdMosi) || (oldEpdCs   != epdCs)   ||
-                  (oldEpdDc   != epdDc)   || (oldEpdRst  != epdRst)  ||
-                  (oldEpdBusy != epdBusy);
+    pinsChanged = pinsChanged || (isStartblock() &&  // unused otherwise
+                  ((oldEpdSck  != epdSck)  || (oldEpdMiso != epdMiso) ||
+                   (oldEpdMosi != epdMosi) || (oldEpdCs   != epdCs)   ||
+                   (oldEpdDc   != epdDc)   || (oldEpdRst  != epdRst)  ||
+                   (oldEpdBusy != epdBusy)));
   #endif
 
   if (pinsChanged && !firstReadFromConfig) {
@@ -1408,6 +1444,15 @@ void UsermodRaceLink::appendConfigData(Print& settingsScript) {
     settingsScript.printf_P(PSTR("addOption(dd,'%u — %s',%u);"), (unsigned)c.id, c.name,
                             (unsigned)c.id);
   }
+
+  #if defined(RACELINK_STARTBLOCK) && !defined(RACELINK_STARTBLOCK_FIXED)
+  settingsScript.print(F("dd=addDropdown('RaceLink','Startblock Display');"));
+  for (uint8_t i = 0; i < RaceLinkStartblock::DISPLAY_COUNT; ++i) {
+    settingsScript.printf_P(PSTR("addOption(dd,'%s',%u);"),
+                            RaceLinkStartblock::name((RaceLinkStartblock::Display)i), (unsigned)i);
+  }
+  settingsScript.print(F("addInfo('RaceLink:Startblock Display',1,'the node restarts when this is changed');"));
+  #endif
 
   // The frequency is not editable, so it is not a field -- but without it
   // the two dropdowns never say what they actually mean in MHz.
@@ -1933,13 +1978,12 @@ bool UsermodRaceLink::handleStreamPacket(const uint8_t* buf, uint8_t len, const 
   const RaceLinkTransport::StreamStatus status = RaceLinkTransport::handleStreamPacket(rl, p);
   if (status != RaceLinkTransport::StreamStatus::StreamEnd) return false;
 
-#if defined(RACELINK_STARTBLOCK)
-  const bool confirm = true;
-#else
   // The pilots of a heat go to a whole group, and the host waits for its start
   // blocks only. An ACK of every other node would take radio time and could
   // cover theirs.
-  const bool confirm = !RaceLinkTransport::isBroadcast3(h.receiver);
+  bool confirm = !RaceLinkTransport::isBroadcast3(h.receiver);
+#if defined(RACELINK_STARTBLOCK)
+  confirm = confirm || isStartblock();
 #endif
   // Not "only for my slots": the host may count on more slots than this block
   // has, and would send those again.
@@ -1961,20 +2005,12 @@ bool UsermodRaceLink::handleStreamPacket(const uint8_t* buf, uint8_t len, const 
       "[RaceLink] STREAM Startblock v1 slot %u chan %s name %s",
       startblock.slot, startblock.chan, nameBuf);
     DEBUG_PRINTLN(logBuf);
-#ifdef RACELINK_EPAPER
-    bool slotValid = true;
-    uint8_t displaySlot = startblock.slot;
-    #if defined(RACELINK_STARTBLOCK)
-      const uint8_t slotCount = constrain(numberOfSlots, (uint8_t)1, (uint8_t)8);
-      const uint8_t slotFirst = constrain(firstSlot, (uint8_t)1, (uint8_t)8);
-      if (startblock.slot < slotFirst || startblock.slot >= (uint8_t)(slotFirst + slotCount)) {
-        slotValid = false;
-      } else {
-        displaySlot = startblock.slot - slotFirst + 1;
-      }
-    #endif
-    if (slotValid && displaySlot <= 4) {
-      setPilotSlotData(nameBuf, startblock.chan, displaySlot);
+#if defined(RACELINK_STARTBLOCK)
+    const uint8_t slotCount = constrain(numberOfSlots, (uint8_t)1, (uint8_t)8);
+    const uint8_t slotFirst = constrain(firstSlot, (uint8_t)1, (uint8_t)8);
+    if (startblockDrawing && startblock.slot >= slotFirst && startblock.slot < (uint8_t)(slotFirst + slotCount)) {
+      const uint8_t displaySlot = startblock.slot - slotFirst + 1;
+      if (displaySlot <= 4) setPilotSlotData(nameBuf, startblock.chan, displaySlot);
     }
 #endif
   } else {
@@ -2333,9 +2369,7 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
         const uint8_t value = constrain(p.data0, (uint8_t)1, (uint8_t)8);
         if (numberOfSlots != value) {
           numberOfSlots = value;
-          #ifdef RACELINK_EPAPER
-            setDisplayLayout(numberOfSlots);
-          #endif
+          if (startblockDrawing) setDisplayLayout(numberOfSlots);
           configNeedsWrite = true;
         }
       } else if (p.option == 0x8D) { // First Slot
@@ -2345,6 +2379,16 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
           configNeedsWrite = true;
         }
       }
+      #if !defined(RACELINK_STARTBLOCK_FIXED)
+      else if (p.option == 0x8E) { // The display of a start block, 0 = this node is none
+        if (RaceLinkStartblock::known(p.data0) && startblockDisplay != p.data0) {
+          startblockDisplay = (RaceLinkStartblock::Display)p.data0;
+          configNeedsWrite = true;
+          serializeConfigToFS();  // the loop does not get to it before the restart
+          rfRestart.request(millis());
+        }
+      }
+      #endif
       #endif
       else {
         // unknown option
@@ -2416,6 +2460,9 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
         } break;
         case 0x8D: { // STARTBLOCK: first slot
           d0 = firstSlot;
+        } break;
+        case 0x8E: { // STARTBLOCK: its display, 0 = off. Firmware before 1.1.0 does not answer.
+          d0 = startblockDisplay;
         } break;
         #endif
         default: {
@@ -2668,6 +2715,12 @@ void UsermodRaceLink::sendStatusReplyTo(const uint8_t destLast3[3]) {
     if (macFilterEnabled) cfg |= RACELINK_CFG_MAC_FILTER_ENABLED;
     if (macFilterPersist) cfg |= RACELINK_CFG_MAC_FILTER_PERSIST;
     if (apActive) cfg |= RACELINK_CFG_AP_ACTIVE;
+    #if defined(RACELINK_STARTBLOCK)
+      if (isStartblock()) {
+        cfg |= RACELINK_CFG_STARTBLOCK;
+        if (startblockFault()) cfg |= RACELINK_CFG_STARTBLOCK_FAULT;
+      }
+    #endif
     p.configByte = cfg;
     p.effectId   = strip.getMainSegment().mode;  // active segment mode (renamed from presetId)
     p.brightness = bri;
