@@ -58,6 +58,12 @@ class SourceTest(unittest.TestCase):
                          ["racelinkChipPowerDbm(g_activeRfConfig.tx_power_dbm)"])
         self.assertNotIn("setOutputPower", source)
 
+    def test_no_power_is_stated_that_nobody_knows(self) -> None:
+        # Behind the amplifier only the power of the chip is known, not that of the antenna.
+        source = (ROOT / "racelink_wled.cpp").read_text(encoding="utf-8")
+        self.assertIn('"%d dBm + amplifier (%d dBm set)"', source)
+        self.assertNotRegex(source, r"racelinkChipPowerDbm\([^)]*\)\s*\+")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,18 +1,22 @@
 #pragma once
 #include <stdint.h>
 
-// What the radio chip has to send so that a given power leaves the antenna.
+// What the radio chip may send, by board.
 //
 // tx_power_dbm of a channel is the power at the antenna. On most boards the chip
-// is connected to it directly. Board rev 4 (device type 12) carries an Ai-Thinker
+// is connected to it directly and sends just that. Board rev 4 (device type 12) carries an Ai-Thinker
 // Ra-01SCH-P: an LLCC68 with an amplifier (KCT8102L) behind it. From its data sheet:
 //
 //   "The transmit power level configured for module LLCC68 cannot be greater than
 //    3dBm. Otherwise, too large a power level will burn out the PA."
 //
-// At 3 dBm the module gives 29 dBm, so the amplifier adds 26 dB. It cannot be
-// bypassed. The chip does not go below -9 dBm: the lowest power at the antenna is
-// about 17 dBm, reckoned with these 26 dB. The data sheet has no figures for it.
+// The data sheet gives 29 dBm for 3 dBm, so 26 dB are taken off the power that is
+// set, down to the -9 dBm the chip can do. The amplifier cannot be bypassed.
+//
+// This protects the amplifier, it does not set the power at the antenna: less from
+// the chip hardly makes the amplifier send less. Measured on one board: -9, -6, -3,
+// 0 and 3 dBm arrived with -27, -26, -26, -25 and -25 dBm at the same gateway. How
+// much leaves the antenna is not known, so no code may state a figure for it.
 //
 // A board with a chip of the same type and another module can set both values with
 // -D. A wrong RACELINK_CHIP_MAX_DBM destroys the amplifier.

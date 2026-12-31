@@ -406,12 +406,12 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
     JsonArray row = user.createNestedArray(F("RaceLink LoRa"));
     row.add(line);
   }
-  // At the antenna. An amplifier cannot always be turned down as far as set.
+  // What the chip sends. Behind an amplifier the power at the antenna is not known.
   {
     const int set = g_activeRfConfig.tx_power_dbm;
-    const int sent = racelinkChipPowerDbm(set) + RACELINK_AMPLIFIER_DB;
-    char line[32];
-    snprintf(line, sizeof(line), sent == set ? "%d dBm" : "about %d dBm (%d set)", sent, set);
+    char line[48];
+    snprintf(line, sizeof(line), RACELINK_AMPLIFIER_DB ? "%d dBm + amplifier (%d dBm set)" : "%d dBm",
+             (int)racelinkChipPowerDbm(set), set);
     user.createNestedArray(F("RaceLink TX Power")).add(line);
   }
 #endif
