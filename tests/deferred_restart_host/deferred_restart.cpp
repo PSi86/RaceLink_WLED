@@ -6,6 +6,8 @@
 
 using RaceLinkDeferredRestart::DeferredRestart;
 using RaceLinkDeferredRestart::MAX_WAIT_MS;
+using RaceLinkDeferredRestart::SETTINGS_WAIT_MS;
+using RaceLinkDeferredRestart::SettingsRestart;
 
 namespace {
 
@@ -61,6 +63,18 @@ int main() {
     check(!r.due(0xFFFFFFFFu, true), "before the millisecond counter wraps");
     check(!r.due(0x00000010u, true), "after the millisecond counter wrapped");
     check(r.due(0xFFFFFF00u + MAX_WAIT_MS, true), "the limit holds across the wrap");
+  }
+  {
+    SettingsRestart r;
+    check(!r.due(99999, false), "nobody has changed anything");
+    r.request(5000);
+    check(!r.due(5000, false), "WLED has not even noted that it has to save");
+    check(!r.due(4990, false), "a time taken before the request does not count as expired");
+    check(!r.due(5000 + SETTINGS_WAIT_MS, true), "the settings are not saved yet");
+    check(r.due(5000 + SETTINGS_WAIT_MS, false), "saved and answered: restart");
+    r.request(0xFFFFFF00u);
+    check(!r.due(0x00000010u, false), "after the millisecond counter wrapped");
+    check(r.due(0xFFFFFF00u + SETTINGS_WAIT_MS, false), "the wait ends across the wrap");
   }
   if (g_failures == 0) std::printf("all checks passed\n");
   return g_failures ? 1 : 0;

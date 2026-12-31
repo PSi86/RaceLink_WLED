@@ -1,4 +1,4 @@
-"""Restart after a channel change (racelink_deferred_restart.h).
+"""Restart after a channel change or new settings (racelink_deferred_restart.h).
 
 The node must not restart while its answer to the host is still waiting or on
 the air. The rule itself runs on the host as C++11, the standard the Arduino
@@ -46,6 +46,16 @@ class DeferredRestartTest(unittest.TestCase):
         loop = re.sub(r"//.*", "", loop)
         self.assertRegex(loop, r"rfRestart\.due\([^;]*rl\.txPending\)\)\s*ESP\.restart\(\)")
         self.assertLess(loop.index("RaceLinkTransport::service("), loop.index("rfRestart.due("))
+
+    def test_new_settings_restart_the_node(self) -> None:
+        """WLED takes doReboot back after readFromConfig(), so that must not be used there."""
+        source = re.sub(r"//.*", "", (ROOT / "racelink_wled.cpp").read_text(encoding="utf-8"))
+        settings = source.split("bool UsermodRaceLink::readFromConfig(", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("doReboot", settings)
+        self.assertEqual(settings.count("settingsRestart.request("), 3)  # display, LoRa pins, Ethernet pins
+        loop = source.split("void UsermodRaceLink::loop()", 1)[1].split("\n}", 1)[0]
+        self.assertRegex(loop, r"settingsRestart\.due\(nowMs, configNeedsWrite\)\) doReboot = true")
+        self.assertLess(loop.index("settingsRestart.due("), loop.index("if (!radio) return"))
 
 
 if __name__ == "__main__":

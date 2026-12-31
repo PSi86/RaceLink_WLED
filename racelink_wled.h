@@ -766,6 +766,8 @@ private:
 
   // Restart after a command that needs one, once its ACK has left the radio.
   RaceLinkDeferredRestart::DeferredRestart rfRestart;
+  // Restart after new settings that are only read at the start: pins, display.
+  RaceLinkDeferredRestart::SettingsRestart settingsRestart;
 
   // Set by applySeededLedConfig() once it has asked WLED to rebuild its
   // busses. WLED performs that rebuild in loop() *after* it has called

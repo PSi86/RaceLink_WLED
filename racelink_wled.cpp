@@ -311,6 +311,8 @@ void UsermodRaceLink::loop() {
   serviceIndicator(nowMs);
   trackFx.active(nowMs);  // notes the end of a tint also while nothing is drawn
   dimmer.service(nowMs);
+  // Not after the radio: with wrong pins there is none, and new ones bring it back.
+  if (settingsRestart.due(nowMs, configNeedsWrite)) doReboot = true;
 
   // The bus rebuild requested by applySeededLedConfig() happens in WLED's
   // loop *after* it has called UsermodManager::loop() (wled.cpp: usermods
@@ -836,7 +838,7 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
         RaceLinkStartblock::fromConfig(saved, !top[F("Number of Slots (1-8)")].isNull());
       // Written at once, so that what a node was before 1.1.0 is asked only once.
       if (saved < 0) configNeedsWrite = true;
-      if (bootConfigDone && wanted != startblockDisplay) doReboot = true;
+      if (bootConfigDone && wanted != startblockDisplay) settingsRestart.request(millis());
       startblockDisplay = wanted;
     }
     #endif
@@ -942,7 +944,7 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
 
   if (pinsChanged && !firstReadFromConfig) {
     DEBUG_PRINTLN(F("[RaceLink] Pin config changed — rebooting to apply"));
-    doReboot = true;
+    settingsRestart.request(millis());
   }
 #endif // !RACELINK_ETH
 
@@ -965,7 +967,7 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
                               (oldEthRst  != ethRst)  || (oldEthInt  != ethInt);
   if (ethPinsChanged && !firstReadFromConfig) {
     DEBUG_PRINTLN(F("[RaceLink] ETH pin config changed — rebooting to apply"));
-    doReboot = true;
+    settingsRestart.request(millis());
   }
 #endif
   firstReadFromConfig = false;
