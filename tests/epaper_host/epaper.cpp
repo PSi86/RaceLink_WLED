@@ -136,7 +136,9 @@ static void pictures(size_t size) {
 // Nothing is connected, or the other panel. later: the right one is plugged in.
 static void fault(Panel right) {
   check(begin(), "started");
+  const uint32_t start = g_now;
   runWorker();
+  check(g_now - start < 1000, "known before the node announces itself, " + std::to_string(g_now - start) + " ms");
   check(!epaperAnswers(), "no answer from the panel that was set");
   setPilotSlotData("ANNA", "R1", 1);
   later(15000);

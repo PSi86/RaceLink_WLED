@@ -465,6 +465,9 @@ static void renderAll(bool fullRefresh, uint8_t n, const char nick[8][21], const
 // resistor of the ESP32, and the other panel rests at the opposite level. But as
 // long as that one is busy after the reset it looks like this one at rest, so the
 // line is read late and has to keep its level.
+//
+// Takes less than 0.7 s. The node announces itself to the host 1 s after its start,
+// so the result is there before the host can ask.
 static bool panelAnswers()
 {
   if (g_epdIdleLevel < 0 || g_epdBusy_pin < 0 || g_epdRst < 0) return true; // nobody can tell
@@ -475,11 +478,11 @@ static bool panelAnswers()
   digitalWrite(g_epdRst, LOW);
   delay(20);
   digitalWrite(g_epdRst, HIGH);
-  delay(300);
+  delay(250);
 
   const uint32_t start = millis();
   uint8_t steady = 0;
-  while (steady < 50 && (uint32_t)(millis() - start) < 1000)
+  while (steady < 50 && (uint32_t)(millis() - start) < 400)
   {
     pinMode(g_epdBusy_pin, INPUT_PULLUP);
     delay(1);
