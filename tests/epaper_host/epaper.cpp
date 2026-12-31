@@ -172,6 +172,26 @@ static void connectedLater(Panel later_) {
   check(refreshes.size() == 1 && refreshes[0].full, "the next pilot is on the panel");
 }
 
+// The number of slots is known before the display starts, from the saved settings.
+static void slots() {
+  setDisplayLayout(2);
+  check(begin(), "started");
+  runWorker();
+  g_now += 11000;
+  check(setPilotSlotData("ANNA", "R1", 1), "the first pilot is taken");
+  later(2000);
+  g_now += 11000;
+  check(setPilotSlotData("BEN", "R3", 2), "the second pilot is taken");
+  later(2000);
+  check(refreshes.size() == 3 && refreshes[1].picture != refreshes[2].picture, "and is on the panel");
+  check(!setPilotSlotData("CLEO", "R5", 3), "there is no third slot");
+
+  setDisplayLayout(1);
+  check(!setPilotSlotData("BEN", "R3", 2), "one slot after the change");
+  setDisplayLayout(3);
+  check(setPilotSlotData("CLEO", "R5", 3), "three slots after the change");
+}
+
 // The function is off.
 static void off() {
   setDisplayLayout(4);
@@ -198,6 +218,7 @@ int main(int argc, char** argv) {
   if (scenario == "pictures") pictures(setting == RaceLinkStartblock::DISPLAY_EPAPER_29 ? 128 * 296 / 8 : 240 * 416 / 8);
   else if (scenario == "later") connectedLater(setting == RaceLinkStartblock::DISPLAY_EPAPER_29 ? P29 : P37);
   else if (scenario == "clean up") cleanUp();
+  else if (scenario == "slots") slots();
   else if (scenario == "off") off();
   else if (scenario == "memory") memory();
   else return 2;

@@ -98,6 +98,11 @@ class EpaperTest(unittest.TestCase):
             with self.subTest(display=display):
                 self.run_program(display, OFF, "later")
 
+    def test_the_saved_number_of_slots_counts_after_a_restart(self) -> None:
+        for display in (EPAPER_37, EPAPER_29):
+            with self.subTest(display=display):
+                self.run_program(display, display, "slots")
+
     def test_nothing_runs_while_the_function_is_off(self) -> None:
         self.run_program(OFF, OFF, "off")
 

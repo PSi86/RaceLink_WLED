@@ -23,6 +23,7 @@
         miso may be -1 if the panel doesn't expose MISO (typical for e-paper).
 
     - void setDisplayLayout(uint8_t numPilots);   // 1..8
+        Counts before epaperInit() as well as after it.
         1: single row (nickname large, right full-height inverted bar)
         2..: multi row (one row per slot, right inverted bar per row)
 

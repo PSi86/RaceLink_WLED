@@ -692,13 +692,8 @@ bool epaperInit(RaceLinkStartblock::Display kind, int8_t mosi, int8_t sck, int8_
   g_epdRst      = rst;
   g_epdBusy_pin = busy;
 
-  // Initialize main-thread state before the worker can observe it.
-  for (uint8_t i = 0; i < 8; i++)
-  {
-    g_nick[i][0]  = '\0';
-    g_label[i][0] = '\0';
-  }
-  g_numPilots = 1;
+  // Initialize main-thread state before the worker can observe it. Not the number of
+  // slots: setDisplayLayout() has set it from the saved settings already.
   g_hasPilotData = false;
   g_refreshPending = false;
   g_lastNewDataMs = 0;
