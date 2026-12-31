@@ -406,6 +406,14 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
     JsonArray row = user.createNestedArray(F("RaceLink LoRa"));
     row.add(line);
   }
+  // At the antenna. An amplifier cannot always be turned down as far as set.
+  {
+    const int set = g_activeRfConfig.tx_power_dbm;
+    const int sent = racelinkChipPowerDbm(set) + RACELINK_AMPLIFIER_DB;
+    char line[32];
+    snprintf(line, sizeof(line), sent == set ? "%d dBm" : "about %d dBm (%d set)", sent, set);
+    user.createNestedArray(F("RaceLink TX Power")).add(line);
+  }
 #endif
 
   // MyID 3B
@@ -1171,7 +1179,7 @@ bool UsermodRaceLink::radioInit() {
   phy.crcOn     = true;
 
   // C3 / HT-CT62 specific:
-  phy.txPowerDbm   = g_activeRfConfig.tx_power_dbm;
+  phy.txPowerDbm   = racelinkChipPowerDbm(g_activeRfConfig.tx_power_dbm);
   phy.dio2RfSwitch = 1;                    // SX1262 (HT-CT62) or also LLCC68 (DreamLNK)
   phy.rxBoost      = -1;                   // or 1/0 depending on board tests
 

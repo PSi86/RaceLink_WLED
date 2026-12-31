@@ -28,6 +28,7 @@ extern "C" {
 #ifndef DEV_TYPE
   #define DEV_TYPE 10 // WLED Device type for RaceLink
 #endif
+#include "racelink_power.h"  // goes by DEV_TYPE
 
 // AdvancedFields: parsed body of an OPC_CONTROL packet (variable-length wire
 // format described near P_Control in racelink_proto.h). fieldMask/extMask
