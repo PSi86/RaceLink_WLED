@@ -162,7 +162,6 @@ enum GateStatusCfgFlags : uint8_t {
   RACELINK_CFG_MAC_FILTER_PERSIST  = 1u << 1,
   RACELINK_CFG_AP_ACTIVE           = 1u << 2,
   RACELINK_CFG_STARTBLOCK          = 1u << 3,  // works as a start block, see racelink_startblock.h
-  RACELINK_CFG_STARTBLOCK_FAULT    = 1u << 4,  // ... but its display does not work
 };
 
 // README WLAN Behaviour in WLED
@@ -704,19 +703,17 @@ private:
   #if defined(RACELINK_STARTBLOCK)
     uint8_t numberOfSlots = 1;
     uint8_t firstSlot = 1;
-    // What is set, and what this node was started with. They differ only until
-    // the restart that follows a change.
+    // What is set, and what this node works with. They differ until the restart that
+    // follows a change, and if the start block could not start.
     #if defined(RACELINK_STARTBLOCK_FIXED)
       RaceLinkStartblock::Display startblockDisplay = RaceLinkStartblock::DISPLAY_BUILT_IN;
     #else
       RaceLinkStartblock::Display startblockDisplay = RaceLinkStartblock::DISPLAY_OFF;
     #endif
     RaceLinkStartblock::Display startblockRunning = RaceLinkStartblock::DISPLAY_OFF;
-    bool startblockPinsTaken = false;
-    bool startblockDrawing = false;  // the display has its pins and its memory
+    const char* startblockProblem = nullptr;  // why it could not start
     bool isStartblock() const { return startblockRunning != RaceLinkStartblock::DISPLAY_OFF; }
     void beginStartblock();
-    const char* startblockFault() const;  // nullptr if the display works
   #endif
 
   // ===== Debug/Diag =====

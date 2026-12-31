@@ -48,10 +48,16 @@ class StartblockTest(unittest.TestCase):
 
     def test_the_status_reports_what_runs_and_not_what_is_set(self) -> None:
         status = self.source.split("void UsermodRaceLink::sendStatusReplyTo", 1)[1].split("\n}", 1)[0]
-        self.assertRegex(status, r"if \(isStartblock\(\)\) \{\s*cfg \|= RACELINK_CFG_STARTBLOCK;\s*"
-                                 r"if \(startblockFault\(\)\) cfg \|= RACELINK_CFG_STARTBLOCK_FAULT;")
+        self.assertIn("if (isStartblock()) cfg |= RACELINK_CFG_STARTBLOCK;", status)
         self.assertNotIn("startblockDisplay", status)
         self.assertRegex(_code("racelink_wled.h"), r"bool isStartblock\(\) const \{ return startblockRunning != ")
+
+    def test_it_is_a_start_block_only_if_it_could_start(self) -> None:
+        begin = self.source.split("void UsermodRaceLink::beginStartblock()", 1)[1].split("\n}", 1)[0]
+        runs = begin.index("startblockRunning =")
+        for reason in ('"its pins are in use"', '"not enough memory"'):
+            self.assertRegex(begin[begin.index(reason):runs], r"return;\s*\}")
+        self.assertEqual(self.source.count("startblockRunning ="), 1)
 
     def test_only_a_start_block_answers_to_a_group(self) -> None:
         stream = self.source.split("bool UsermodRaceLink::handleStreamPacket", 1)[1].split("\n}", 1)[0]

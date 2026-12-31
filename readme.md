@@ -128,7 +128,12 @@ restarts and reports itself as a start block from then on. While the setting is
 | `e-paper 2.9"` | DEPG0290BS, 128×296, controller SSD1680 |
 
 The pins are in the build profile (`RACELINK_EPAPER_*`) and can be changed on the same
-settings page. If the display does not answer, the info page of WLED and the host say so.
+settings page. If they are in use for something else, the node stays a normal one, and the
+info page of WLED says why.
+
+Which display is connected the node cannot find out, it has to be set. After every start
+the display shows "RaceLink Startblock", that is how you see that it works. After that it is
+drawn only when the host sends something: e-paper keeps its picture without power.
 
 The Heltec Wireless Paper has its display built in and is always a start block.
 

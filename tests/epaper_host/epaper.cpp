@@ -99,6 +99,7 @@ static int errors = 0;
 static void check(bool ok, const std::string& what) { if (!ok) { errors++; printf("FAILED: %s\n", what.c_str()); } }
 static void runWorker() { try { g_worker(nullptr); } catch (Idle&) {} }
 static void later(uint32_t ms) { g_now += ms; service_epaper(); runWorker(); }
+static void day() { for (int i = 0; i < 24 * 60; i++) later(60000); }
 
 static RaceLinkStartblock::Display setting;
 static bool begin() {
@@ -109,7 +110,6 @@ static void pictures(size_t size) {
   check(begin(), "started");
   runWorker();
   check(refreshes.size() == 1, "one picture after the start");
-  check(epaperAnswers(), "the panel answers");
 
   const char* names[] = {"ANNA", "BEN", "CLEO", "DAN", "EVE", "FINN", "GINA"};
   for (size_t i = 0; i < 7; i++) {
@@ -117,7 +117,6 @@ static void pictures(size_t size) {
     setPilotSlotData(names[i], "R1", 1);
     later(2000);
     check(refreshes.size() == i + 2, std::string("one picture for ") + names[i]);
-    check(epaperAnswers(), std::string("the panel answers for ") + names[i]);
   }
 
   for (size_t i = 0; i < refreshes.size(); i++) {
@@ -131,34 +130,46 @@ static void pictures(size_t size) {
   }
   check(asleep, "the panel sleeps at the end");
   check(!usedAsleep, "no command to the sleeping panel");
+
+  const size_t before = refreshes.size();
+  const size_t sent = bytes, wokenUp = resets;
+  day();
+  check(refreshes.size() == before && bytes == sent && resets == wokenUp, "nothing new, so the panel is left alone");
+  setPilotSlotData("GINA", "R1", 1);
+  later(2000);
+  check(refreshes.size() == before + 1, "what the host sends is drawn, also if it is the same");
 }
 
-// Nothing is connected, or the other panel. later: the right one is plugged in.
-static void fault(Panel right) {
-  check(begin(), "started");
-  const uint32_t start = g_now;
+// A panel with partial refreshes, as on the Heltec Wireless Paper.
+static void cleanUp() {
+  begin();
   runWorker();
-  check(g_now - start < 1000, "known before the node announces itself, " + std::to_string(g_now - start) + " ms");
-  check(!epaperAnswers(), "no answer from the panel that was set");
+  g_now += 11000;
   setPilotSlotData("ANNA", "R1", 1);
-  later(15000);
-  later(5000);
-  check(!epaperAnswers(), "still no answer");
-  check(bytes == 0, "nothing sent to a panel that is not the right one, " + std::to_string(bytes) + " bytes");
-  check(resets == 1, "not asked all the time, " + std::to_string(resets) + " times");
+  later(2000);
+  check(refreshes.size() == 2, "the pilot");
+  later(350000);
+  check(refreshes.size() == 2, "not yet");
+  later(20000);
+  check(refreshes.size() == 3, "once more in full");
+  day();
+  check(refreshes.size() == 3, "and then no more");
+}
 
-  panel = right;
-  later(30000);
-  check(epaperAnswers(), "answers when it is connected");
-  check(refreshes.size() == 1, "shows what it has missed");
+// No panel is there when the node starts. It cannot know, and shows the next pilot on
+// the one that is connected later.
+static void connectedLater(Panel later_) {
+  check(begin(), "started");
+  runWorker();
+  g_now += 11000;
+  setPilotSlotData("ANNA", "R1", 1);
+  later(2000);
+  check(refreshes.empty(), "nobody there to show it");
+  panel = later_;
+  g_now += 11000;
   setPilotSlotData("BEN", "R1", 1);
-  later(12000);
-  check(refreshes.size() == 2 && refreshes[0].picture != refreshes[1].picture, "and the next pilot");
-
-  panel = NONE;
-  setPilotSlotData("CLEO", "R1", 1);
-  later(12000);
-  check(!epaperAnswers(), "noticed when it is gone again");
+  later(2000);
+  check(refreshes.size() == 1 && refreshes[0].full, "the next pilot is on the panel");
 }
 
 // The function is off.
@@ -185,7 +196,8 @@ int main(int argc, char** argv) {
   setting = (RaceLinkStartblock::Display)atoi(argv[1]);
   panel = (Panel)atoi(argv[2]);
   if (scenario == "pictures") pictures(setting == RaceLinkStartblock::DISPLAY_EPAPER_29 ? 128 * 296 / 8 : 240 * 416 / 8);
-  else if (scenario == "fault") fault(setting == RaceLinkStartblock::DISPLAY_EPAPER_29 ? P29 : P37);
+  else if (scenario == "later") connectedLater(setting == RaceLinkStartblock::DISPLAY_EPAPER_29 ? P29 : P37);
+  else if (scenario == "clean up") cleanUp();
   else if (scenario == "off") off();
   else if (scenario == "memory") memory();
   else return 2;

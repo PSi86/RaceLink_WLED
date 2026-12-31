@@ -21,12 +21,6 @@
         display: which panel is connected. A board with a built-in one ignores it.
         miso may be -1 if the panel doesn't expose MISO (typical for e-paper).
 
-    - bool epaperAnswers();
-        False when the panel did not answer the last time something was to be
-        drawn: none is connected, or it is another one than was set. It is asked
-        again before every picture, and every RACELINK_EPAPER_RETRY_MS until it
-        answers.
-
     - void setDisplayLayout(uint8_t numPilots);   // 1..8
         1: single row (nickname large, right full-height inverted bar)
         2..: multi row (one row per slot, right inverted bar per row)
@@ -37,7 +31,8 @@
         Returns false if slot is out of range or exceeds the configured layout.
 
     - void service_epaper();
-        Call this from loop(). When the deferred-refresh timer is due, it
+        Call this from loop(). It draws only what is new, a picture that has not
+        changed stays as it is. When the deferred-refresh timer is due, it
         signals the worker task to render. Returns immediately; the actual
         render (some seconds) happens off the main loop.
 
@@ -48,7 +43,6 @@
 
 bool epaperInit(RaceLinkStartblock::Display display, int8_t mosi, int8_t sck, int8_t miso,
                 int8_t cs, int8_t dc, int8_t rst, int8_t busy);
-bool epaperAnswers();
 void setDisplayLayout(uint8_t numPilots);
 bool setPilotSlotData(const char* nickname, const char* raceLabel, uint8_t slot);
 void service_epaper();

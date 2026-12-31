@@ -255,8 +255,7 @@ void UsermodRaceLink::setup() {
 
 #if defined(RACELINK_STARTBLOCK)
 void UsermodRaceLink::beginStartblock() {
-  startblockRunning = startblockDisplay;
-  if (!isStartblock()) return;
+  if (startblockDisplay == RaceLinkStartblock::DISPLAY_OFF) return;
 
   #ifdef RACELINK_EPAPER_VEXT
     // Power the e-ink rail before any SPI/init activity (Heltec Wireless Paper:
@@ -277,19 +276,16 @@ void UsermodRaceLink::beginStartblock() {
   };
   if (!PinManager::allocateMultiplePins(epdPins, sizeof(epdPins) / sizeof(epdPins[0]),
                                         PinOwner::UM_Unspecified)) {
-    startblockPinsTaken = true;
+    startblockProblem = "its pins are in use";
     DEBUG_PRINTLN(F("[RaceLink] the pins of the start block display are in use"));
     return;
   }
   setDisplayLayout(numberOfSlots);
-  startblockDrawing = epaperInit(startblockRunning, epdMosi, epdSck, epdMiso, epdCs, epdDc, epdRst, epdBusy);
-}
-
-const char* UsermodRaceLink::startblockFault() const {
-  if (startblockPinsTaken) return "its pins are in use";
-  if (!startblockDrawing)  return "not enough memory";
-  if (!epaperAnswers())    return "does not answer";
-  return nullptr;
+  if (!epaperInit(startblockDisplay, epdMosi, epdSck, epdMiso, epdCs, epdDc, epdRst, epdBusy)) {
+    startblockProblem = "not enough memory";
+    return;
+  }
+  startblockRunning = startblockDisplay;
 }
 #endif
 
@@ -359,7 +355,7 @@ void UsermodRaceLink::loop() {
     }
   }
   #if defined(RACELINK_STARTBLOCK)
-  if (startblockDrawing) service_epaper();
+  if (isStartblock()) service_epaper();
   #endif
 }
 
@@ -433,9 +429,11 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
 #if defined(RACELINK_STARTBLOCK)
   {
     char line[56];
-    const char* fault = isStartblock() ? startblockFault() : nullptr;
-    snprintf(line, sizeof(line), "%s%s%s", RaceLinkStartblock::name(startblockRunning),
-             fault ? ": " : "", fault ? fault : "");
+    if (startblockProblem) {
+      snprintf(line, sizeof(line), "not started, %s", startblockProblem);
+    } else {
+      snprintf(line, sizeof(line), "%s", RaceLinkStartblock::name(startblockRunning));
+    }
     user.createNestedArray(F("RaceLink Startblock")).add(line);
   }
 #endif
@@ -828,7 +826,7 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
     getJsonValue(top[F("First Slot (1-8)")], first, 1);
     numberOfSlots = constrain(slots, (uint8_t)1, (uint8_t)8);
     firstSlot = constrain(first, (uint8_t)1, (uint8_t)8);
-    if (startblockDrawing) setDisplayLayout(numberOfSlots);
+    if (isStartblock()) setDisplayLayout(numberOfSlots);
 
     #if !defined(RACELINK_STARTBLOCK_FIXED)
     {
@@ -935,7 +933,7 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
       getJsonValue(ep[F("RST")],  epdRst,  RACELINK_EPAPER_RST);
       getJsonValue(ep[F("BUSY")], epdBusy, RACELINK_EPAPER_BUSY);
     }
-    pinsChanged = pinsChanged || (isStartblock() &&  // unused otherwise
+    pinsChanged = pinsChanged || (startblockDisplay != RaceLinkStartblock::DISPLAY_OFF &&  // unused otherwise
                   ((oldEpdSck  != epdSck)  || (oldEpdMiso != epdMiso) ||
                    (oldEpdMosi != epdMosi) || (oldEpdCs   != epdCs)   ||
                    (oldEpdDc   != epdDc)   || (oldEpdRst  != epdRst)  ||
@@ -2010,7 +2008,7 @@ bool UsermodRaceLink::handleStreamPacket(const uint8_t* buf, uint8_t len, const 
 #if defined(RACELINK_STARTBLOCK)
     const uint8_t slotCount = constrain(numberOfSlots, (uint8_t)1, (uint8_t)8);
     const uint8_t slotFirst = constrain(firstSlot, (uint8_t)1, (uint8_t)8);
-    if (startblockDrawing && startblock.slot >= slotFirst && startblock.slot < (uint8_t)(slotFirst + slotCount)) {
+    if (isStartblock() && startblock.slot >= slotFirst && startblock.slot < (uint8_t)(slotFirst + slotCount)) {
       const uint8_t displaySlot = startblock.slot - slotFirst + 1;
       if (displaySlot <= 4) setPilotSlotData(nameBuf, startblock.chan, displaySlot);
     }
@@ -2371,7 +2369,7 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
         const uint8_t value = constrain(p.data0, (uint8_t)1, (uint8_t)8);
         if (numberOfSlots != value) {
           numberOfSlots = value;
-          if (startblockDrawing) setDisplayLayout(numberOfSlots);
+          if (isStartblock()) setDisplayLayout(numberOfSlots);
           configNeedsWrite = true;
         }
       } else if (p.option == 0x8D) { // First Slot
@@ -2718,10 +2716,7 @@ void UsermodRaceLink::sendStatusReplyTo(const uint8_t destLast3[3]) {
     if (macFilterPersist) cfg |= RACELINK_CFG_MAC_FILTER_PERSIST;
     if (apActive) cfg |= RACELINK_CFG_AP_ACTIVE;
     #if defined(RACELINK_STARTBLOCK)
-      if (isStartblock()) {
-        cfg |= RACELINK_CFG_STARTBLOCK;
-        if (startblockFault()) cfg |= RACELINK_CFG_STARTBLOCK_FAULT;
-      }
+      if (isStartblock()) cfg |= RACELINK_CFG_STARTBLOCK;
     #endif
     p.configByte = cfg;
     p.effectId   = strip.getMainSegment().mode;  // active segment mode (renamed from presetId)

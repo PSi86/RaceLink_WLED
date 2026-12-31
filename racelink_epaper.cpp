@@ -44,20 +44,11 @@
   #endif
 #endif
 
-// Force a full refresh if no full refresh happened within this interval (6 min).
-#ifndef RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS
-  #define RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS 360000
-#endif
-
-// A panel that did not answer is asked again after this time.
-#ifndef RACELINK_EPAPER_RETRY_MS
-  #define RACELINK_EPAPER_RETRY_MS 30000
-#endif
-
-// Optional periodic maintenance refresh (disabled by default).
-// Set to e.g. 600000 (10min) if you notice ghosting over long runtimes.
-#ifndef RACELINK_EPAPER_MAINTENANCE_REFRESH_MS
-  #define RACELINK_EPAPER_MAINTENANCE_REFRESH_MS 0
+// A partial refresh leaves traces of the picture before it. This long after the
+// last one the picture is drawn once more in full, then the panel is left alone.
+// Without partial refreshes this never happens.
+#ifndef RACELINK_EPAPER_CLEAN_UP_MS
+  #define RACELINK_EPAPER_CLEAN_UP_MS 360000
 #endif
 
 // Hibernate between refreshes (saves power). If you run into wake issues, set to 0.
@@ -145,10 +136,6 @@ static SPIClass epdSPI;
 // Holds the picture, so it exists only on a node that has been told to show one.
 static GxEPD2_GFX* display = nullptr;
 
-// The level of the BUSY line of a panel that has nothing to do, -1 if it is not
-// checked. The two panels differ, which is what tells one from the other.
-static int8_t g_epdIdleLevel = -1;
-
 template <typename Panel, typename... Bus>
 static GxEPD2_GFX* newDisplay(int8_t cs, int8_t dc, int8_t rst, int8_t busy, Bus&... bus)
 {
@@ -166,9 +153,8 @@ static char g_label[8][3];   // max 2 chars + NUL
 // Cross-thread status flags. `volatile` because the writer and reader live on
 // different FreeRTOS tasks (and on S3, different cores).
 static volatile bool g_initialized = false; // worker sets after first init+render; main reads in service_epaper
-static volatile bool g_panelAnswers = true;  // worker writes before every picture; main reads
 static bool g_hibernated = false;            // worker-only state
-static volatile bool g_hasPilotData = false; // main writes; worker reads
+static bool g_hasPilotData = false;          // main-thread-only
 
 // Deferred-refresh bookkeeping (main-thread-only).
 static bool g_refreshPending = false;
@@ -458,51 +444,12 @@ static void renderAll(bool fullRefresh, uint8_t n, const char nick[8][21], const
   else        renderLayoutMulti(fullRefresh, n, nick, lbl);
 }
 
-// Whether the panel that was set is connected.
-//
-// Commands go one way, so a node could draw for ever without a panel and never
-// notice. But a panel drives its BUSY line. Without one the line follows the pull
-// resistor of the ESP32, and the other panel rests at the opposite level. But as
-// long as that one is busy after the reset it looks like this one at rest, so the
-// line is read late and has to keep its level.
-//
-// Takes less than 0.7 s. The node announces itself to the host 1 s after its start,
-// so the result is there before the host can ask.
-static bool panelAnswers()
+// Gets the panel ready for a picture. Whether one is connected nobody can tell for
+// sure: commands go one way, and other displays, an LED matrix for example, have
+// nothing that could answer. The start screen is what shows that it works.
+static void wakePanel(bool cold)
 {
-  if (g_epdIdleLevel < 0 || g_epdBusy_pin < 0 || g_epdRst < 0) return true; // nobody can tell
-
-  pinMode(g_epdRst, OUTPUT);
-  digitalWrite(g_epdRst, HIGH);
-  delay(10);
-  digitalWrite(g_epdRst, LOW);
-  delay(20);
-  digitalWrite(g_epdRst, HIGH);
-  delay(250);
-
-  const uint32_t start = millis();
-  uint8_t steady = 0;
-  while (steady < 50 && (uint32_t)(millis() - start) < 400)
-  {
-    pinMode(g_epdBusy_pin, INPUT_PULLUP);
-    delay(1);
-    const int up = digitalRead(g_epdBusy_pin);
-    pinMode(g_epdBusy_pin, INPUT_PULLDOWN);
-    delay(1);
-    const int down = digitalRead(g_epdBusy_pin);
-    steady = (up == g_epdIdleLevel && down == g_epdIdleLevel) ? steady + 1 : 0;
-  }
-  pinMode(g_epdBusy_pin, INPUT);
-  return steady >= 50;
-}
-
-// Gets the panel ready for a picture. False if there is none.
-static bool wakePanel(bool cold)
-{
-  if (!cold && !g_hibernated && g_panelAnswers) return true;
-
-  g_panelAnswers = panelAnswers();
-  if (!g_panelAnswers) return false;
+  if (!cold && !g_hibernated) return;
 
   #if defined(RACELINK_EPAPER_FORK_PANEL)
     // Cold power-up MUST use initial=true: in GxEPD2, init() only runs the
@@ -516,7 +463,6 @@ static bool wakePanel(bool cold)
     display->init(115200, false, 50, false);
   #endif
   g_hibernated = false;
-  return true;
 }
 
 static void maybeHibernate()
@@ -558,11 +504,9 @@ static void epaperTask(void* /*arg*/)
       #if !defined(RACELINK_EPAPER_FORK_PANEL)
         display->epd2.selectSPI(epdSPI, SPISettings(4000000, MSBFIRST, SPI_MODE0));
       #endif
-      if (wakePanel(/*cold=*/true))
-      {
-        renderStartScreen();
-        maybeHibernate();
-      }
+      wakePanel(/*cold=*/true);
+      renderStartScreen();
+      maybeHibernate();
       const uint32_t now = millis();
       g_lastRefreshMs = now;
       g_lastFullRefreshMs = now;
@@ -574,10 +518,9 @@ static void epaperTask(void* /*arg*/)
 
     if (g_epdReqRefresh)
     {
+      g_epdBusy = true; // before the request goes, or the main loop would ask twice
       g_epdReqRefresh = false;
-      g_epdBusy = true;
       const bool full = g_epdReqFull;
-      const bool pilots = g_hasPilotData;
 
       // Snapshot pilot data under the mutex so the main thread can keep updating g_nick/g_label freely.
       uint8_t n = 1;
@@ -598,12 +541,9 @@ static void epaperTask(void* /*arg*/)
         memcpy(lbl,  g_label, sizeof(lbl));
       }
 
-      if (wakePanel(/*cold=*/false))
-      {
-        if (pilots) renderAll(full, n, nick, lbl);
-        else        renderStartScreen(); // it was not there when the node started
-        maybeHibernate();
-      }
+      wakePanel(/*cold=*/false);
+      renderAll(full, n, nick, lbl);
+      maybeHibernate();
 
       const uint32_t now = millis();
       g_lastRefreshMs = now;
@@ -636,12 +576,10 @@ bool epaperInit(RaceLinkStartblock::Display kind, int8_t mosi, int8_t sck, int8_
   if (kind == RaceLinkStartblock::DISPLAY_EPAPER_29)
   {
     display = newDisplay<GxEPD2_290_BS>(cs, dc, rst, busy);
-    g_epdIdleLevel = LOW;
   }
   else
   {
     display = newDisplay<GDEY037T03_NormalWaveform>(cs, dc, rst, busy);
-    g_epdIdleLevel = HIGH;
   }
 #endif
   if (!display) return false;
@@ -670,7 +608,6 @@ bool epaperInit(RaceLinkStartblock::Display kind, int8_t mosi, int8_t sck, int8_
   g_lastFullRefreshMs = 0;
   g_partialRefreshCount = 0;
   g_hibernated = false;
-  g_panelAnswers = true;
   g_initialized = false;
   g_epdBusy = false;
 
@@ -698,8 +635,6 @@ bool epaperInit(RaceLinkStartblock::Display kind, int8_t mosi, int8_t sck, int8_
   if (g_epdWake) xSemaphoreGive(g_epdWake);
   return g_epdTaskHandle != nullptr;
 }
-
-bool epaperAnswers() { return g_panelAnswers; }
 
 void setDisplayLayout(uint8_t numPilots)
 {
@@ -766,20 +701,9 @@ bool setPilotSlotData(const char* nickname, const char* raceLabel, uint8_t slot)
 void service_epaper()
 {
   if (!g_initialized) return;
-  if (g_epdBusy) return; // worker is still rendering; try again next tick
+  if (g_epdBusy || g_epdReqRefresh) return; // worker is still rendering, or about to; try again next tick
 
   const uint32_t now = millis();
-
-  if (!g_panelAnswers)
-  {
-    if ((uint32_t)(now - g_lastRefreshMs) < (uint32_t)RACELINK_EPAPER_RETRY_MS) return;
-    // Shows what it has missed. New data that waits is part of that.
-    g_refreshPending = false;
-    g_epdReqFull = true;
-    g_epdReqRefresh = true;
-    if (g_epdWake) xSemaphoreGive(g_epdWake);
-    return;
-  }
 
   const bool minOk = (uint32_t)(now - g_lastRefreshMs) >= (uint32_t)RACELINK_EPAPER_MIN_REFRESH_INTERVAL_MS;
   if (!minOk) return; // enforce minimum interval between refreshes to prevent issues on some panels when refreshing too frequently
@@ -793,15 +717,13 @@ void service_epaper()
     // dueByDelay: at least RACELINK_EPAPER_MIN_DEFER_MS has passed since the last received update command
     // dueByMax: at least RACELINK_EPAPER_MAX_DEFER_MS has passed since the first received update command (prevents starvation if updates keep coming in)
     // minOk: at least RACELINK_EPAPER_MIN_REFRESH_INTERVAL_MS has passed since the last refresh (full or partial)
-    // periodicFullDue: if RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS is set, a full refresh is due if at least that time has passed since the last full refresh (enforces periodic full refreshes to reduce ghosting, even if updates are infrequent)
-    // fullRefreshDue: if either periodicFullDue is true or the number of partial refreshes since the last full refresh has reached RACELINK_EPAPER_PARTIAL_REFRESH_LIMIT, a full refresh is due; otherwise, a partial refresh is due
+    // fullRefreshDue: a full refresh is due if the last one is at least RACELINK_EPAPER_CLEAN_UP_MS ago or if there have been RACELINK_EPAPER_PARTIAL_REFRESH_LIMIT partial ones since; otherwise, a partial refresh is due
 
     const bool dueByDelay = (uint32_t)(now - g_lastNewDataMs) >= (uint32_t)RACELINK_EPAPER_MIN_DEFER_MS;
     const bool dueByMax   = (uint32_t)(now - g_firstNewDataMs) >= (uint32_t)RACELINK_EPAPER_MAX_DEFER_MS;
 
-    const bool periodicFullDue = (RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS > 0) &&
-      ((uint32_t)(now - g_lastFullRefreshMs) >= (uint32_t)RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS);
-    const bool fullRefreshDue = periodicFullDue || (g_partialRefreshCount >= RACELINK_EPAPER_PARTIAL_REFRESH_LIMIT);
+    const bool fullRefreshDue = (uint32_t)(now - g_lastFullRefreshMs) >= (uint32_t)RACELINK_EPAPER_CLEAN_UP_MS ||
+      (g_partialRefreshCount >= RACELINK_EPAPER_PARTIAL_REFRESH_LIMIT);
 
     if (dueByDelay || dueByMax)
     {
@@ -811,27 +733,13 @@ void service_epaper()
       if (g_epdWake) xSemaphoreGive(g_epdWake);
     }
   }
-  else
+  // Nothing new: the panel keeps its picture without power, so it is not drawn again.
+  else if (g_partialRefreshCount > 0 &&
+           (uint32_t)(now - g_lastRefreshMs) >= (uint32_t)RACELINK_EPAPER_CLEAN_UP_MS)
   {
-    // Optional periodic maintenance refresh to reduce ghosting over very long runtimes
-    if (RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS > 0)
-    {
-      if ((uint32_t)(now - g_lastFullRefreshMs) >= (uint32_t)RACELINK_EPAPER_PERIODIC_FULL_REFRESH_MS)
-      {
-        g_epdReqFull = true;
-        g_epdReqRefresh = true;
-        if (g_epdWake) xSemaphoreGive(g_epdWake);
-      }
-    }
-    else if (RACELINK_EPAPER_MAINTENANCE_REFRESH_MS > 0)
-    {
-      if ((uint32_t)(now - g_lastRefreshMs) >= (uint32_t)RACELINK_EPAPER_MAINTENANCE_REFRESH_MS)
-      {
-        g_epdReqFull = true;
-        g_epdReqRefresh = true;
-        if (g_epdWake) xSemaphoreGive(g_epdWake);
-      }
-    }
+    g_epdReqFull = true;
+    g_epdReqRefresh = true;
+    if (g_epdWake) xSemaphoreGive(g_epdWake);
   }
 }
 

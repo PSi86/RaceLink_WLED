@@ -47,36 +47,41 @@ class EpaperTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
-        cls.exe = Path(tmp.name) / "program"
+        cls.folder = Path(tmp.name)
+        cls.exe = cls.build("program")
+
+    @classmethod
+    def build(cls, name: str, *flags: str) -> Path:
+        exe = cls.folder / name
         host = ROOT / "tests" / "epaper_host"
         build = subprocess.run(
-            [GXX, "-std=gnu++11", "-O1", "-w", "-DESP32", "-I", str(host / "stubs"),
+            [GXX, "-std=gnu++11", "-O1", "-w", "-DESP32", *flags, "-I", str(host / "stubs"),
              "-I", str(GXEPD2), str(host / "epaper.cpp"), str(GXEPD2 / "GxEPD2_EPD.cpp"),
-             *(str(GXEPD2 / driver) for driver in DRIVERS), "-o", str(cls.exe)],
+             *(str(GXEPD2 / driver) for driver in DRIVERS), "-o", str(exe)],
             capture_output=True, text=True,
         )
         if build.returncode:
             raise AssertionError(build.stderr[-4000:])
+        return exe
 
-    def run_program(self, display: str, connected: str, scenario: str) -> None:
-        result = subprocess.run([str(self.exe), display, connected, scenario],
+    def run_program(self, display: str, connected: str, scenario: str, exe: Path | None = None) -> None:
+        result = subprocess.run([str(exe or self.exe), display, connected, scenario],
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_every_picture_is_a_full_one(self) -> None:
+    def test_only_what_is_new_is_drawn_and_in_full(self) -> None:
         for display in (EPAPER_37, EPAPER_29):
             with self.subTest(display=display):
                 self.run_program(display, display, "pictures")
 
-    def test_a_missing_panel_is_noticed_and_found_again(self) -> None:
+    def test_partial_refreshes_are_cleaned_up_once(self) -> None:
+        exe = self.build("partial", "-DRACELINK_EPAPER_PARTIAL_REFRESH_LIMIT=5")
+        self.run_program(EPAPER_29, EPAPER_29, "clean up", exe)
+
+    def test_a_panel_that_is_connected_later_shows_the_next_pilot(self) -> None:
         for display in (EPAPER_37, EPAPER_29):
             with self.subTest(display=display):
-                self.run_program(display, OFF, "fault")
-
-    def test_the_other_panel_is_noticed(self) -> None:
-        for display, connected in ((EPAPER_37, EPAPER_29), (EPAPER_29, EPAPER_37)):
-            with self.subTest(display=display):
-                self.run_program(display, connected, "fault")
+                self.run_program(display, OFF, "later")
 
     def test_nothing_runs_while_the_function_is_off(self) -> None:
         self.run_program(OFF, OFF, "off")
