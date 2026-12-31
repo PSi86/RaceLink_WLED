@@ -8,8 +8,12 @@ loads anew. So this checks what is sent, not how the library is set.
 How the BUSY line of a panel behaves is taken from the drivers. That a real panel
 does the same can only be seen on one.
 
+The start picture is drawn with the real Adafruit GFX library, so that the letters
+have their real size.
+
 It needs g++ and the sources of GxEPD2, either named by GXEPD2_SRC or from a
-build in external/WLED. Without them the test is skipped.
+build in external/WLED, and for the start picture those of Adafruit GFX, named by
+GFX_SRC or next to GxEPD2. Without them the tests are skipped.
 """
 
 from __future__ import annotations
@@ -38,6 +42,17 @@ def _gxepd2_src() -> Path | None:
 
 
 GXEPD2 = _gxepd2_src()
+
+
+def _gfx_src() -> Path | None:
+    named = os.environ.get("GFX_SRC")
+    if named and not (Path(named) / "Adafruit_GFX.cpp").is_file():
+        raise FileNotFoundError(f"GFX_SRC={named} has no Adafruit_GFX.cpp")
+    found = Path(named) if named else GXEPD2 and GXEPD2.parents[1] / "Adafruit GFX Library" / "src"
+    return found if found and (found / "Adafruit_GFX.cpp").is_file() else None
+
+
+GFX = _gfx_src()
 
 
 @unittest.skipUnless(GXX, "g++ is not available")
@@ -88,6 +103,61 @@ class EpaperTest(unittest.TestCase):
 
     def test_without_memory_nothing_starts(self) -> None:
         self.run_program(EPAPER_37, EPAPER_37, "memory")
+
+
+@unittest.skipUnless(GXX, "g++ is not available")
+@unittest.skipUnless(GXEPD2 and GFX, "the sources of GxEPD2 and Adafruit GFX are not available")
+class StartPictureTest(unittest.TestCase):
+    """Title, build target and version, all of it on the panel, with rules between them."""
+
+    PANELS = {"3.7": (416, 240), "2.9": (296, 128), "Wireless Paper": (250, 122)}
+    TARGETS = ("RaceLink_Node_V3_TYPE_11", "RaceLink_Node_V4_TYPE_12", "RaceLink_Node_V6_HeltecWPaper_TYPE_51",
+               "X" * 47)  # the longest name WLED takes, without a place to break it
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.exe = Path(tmp.name) / "start"
+        host = ROOT / "tests" / "epaper_host"
+        build = subprocess.run(
+            [GXX, "-std=gnu++11", "-O1", "-w", "-DESP32", "-DARDUINO=200", "-I", str(GFX), "-I", str(host / "stubs"),
+             "-I", str(GXEPD2), str(host / "start.cpp"), str(GFX / "Adafruit_GFX.cpp"), str(GXEPD2 / "GxEPD2_EPD.cpp"),
+             *(str(GXEPD2 / driver) for driver in DRIVERS), "-o", str(cls.exe)],
+            capture_output=True, text=True,
+        )
+        if build.returncode:
+            raise AssertionError(build.stderr[-4000:])
+
+    def picture(self, panel: str, target: str, version: str) -> list[str]:
+        width, height = self.PANELS[panel]
+        result = subprocess.run([str(self.exe), str(width), str(height), target, version],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = result.stdout.split("\n")[2:-1]
+        self.assertEqual((len(rows), len(rows[0])), (height, width))
+        return rows
+
+    def test_everything_is_on_the_panel_and_apart(self) -> None:
+        for panel in self.PANELS:
+            for target in self.TARGETS:
+                with self.subTest(panel=panel, target=target):
+                    rows = self.picture(panel, target, "1.10.12-test")
+                    # Letters that are cut off would touch the edge.
+                    self.assertNotIn("1", "".join(rows[:2] + rows[-2:]))
+                    self.assertNotIn("1", "".join(row[:4] + row[-4:] for row in rows))
+                    rules = [i for i, row in enumerate(rows) if row.strip("0") == "1" * (len(row) - 12)]
+                    self.assertEqual([b - a for a, b in zip(rules, rules[1:])].count(1), 2, rules)
+                    # White above and below each rule, and a text in each of the three parts.
+                    parts = [rows[:rules[0]], rows[rules[1] + 1:rules[2]], rows[rules[3] + 1:]]
+                    self.assertTrue(all("1" in "".join(part) for part in parts))
+                    for i in (rules[0] - 1, rules[1] + 1, rules[2] - 1, rules[3] + 1):
+                        self.assertNotIn("1", rows[i])
+
+    def test_the_names_are_shown(self) -> None:
+        one = self.picture("3.7", self.TARGETS[0], "1.1.0")
+        self.assertNotEqual(one, self.picture("3.7", self.TARGETS[1], "1.1.0"))
+        self.assertNotEqual(one, self.picture("3.7", self.TARGETS[0], "1.1.1"))
 
 
 if __name__ == "__main__":

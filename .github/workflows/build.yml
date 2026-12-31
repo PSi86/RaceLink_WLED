@@ -53,11 +53,14 @@ jobs:
       # tests/test_epaper.py runs our display code with the real driver. Without
       # its sources that test is skipped.
       - name: Fetch the display driver for the tests
-        run: git clone --quiet --depth 1 --branch 1.6.9 https://github.com/ZinggJM/GxEPD2.git "$RUNNER_TEMP/GxEPD2"
+        run: |
+          git clone --quiet --depth 1 --branch 1.6.9 https://github.com/ZinggJM/GxEPD2.git "$RUNNER_TEMP/GxEPD2"
+          git clone --quiet --depth 1 --branch 2.0.1 https://github.com/adafruit/Adafruit-GFX-Library.git "$RUNNER_TEMP/GFX"
 
       - name: Run static tests
         env:
           GXEPD2_SRC: ${{ runner.temp }}/GxEPD2/src
+          GFX_SRC: ${{ runner.temp }}/GFX/src
         run: python -m unittest discover -s tests -p "test_*.py"
 
       - name: Resolve WLED source ref

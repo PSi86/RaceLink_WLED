@@ -14,6 +14,7 @@ class Adafruit_GFX {
   int16_t height() const { return rotation_ & 1 ? WIDTH : HEIGHT; }
   void setFont(const GFXfont* f) { size_ = f->size; }
   void setTextColor(uint16_t c) { color_ = c; }
+  void setTextWrap(bool) {}
   void setCursor(int16_t x, int16_t y) { x_ = x; y_ = y; }
   void getTextBounds(const char* s, int16_t x, int16_t y, int16_t* x1, int16_t* y1, uint16_t* w, uint16_t* h) {
     *x1 = x; *y1 = y - size_; *w = uint16_t(strlen(s) * size_); *h = size_;

@@ -1,6 +1,7 @@
 #ifdef RACELINK_EPAPER
 
 #include "racelink_epaper.h"
+#include "racelink_version.h"
 #include <SPI.h>
 #include <new>
 
@@ -16,6 +17,7 @@
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
+#include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeMonoBold9pt7b.h>
 
 // -----------------------------
@@ -294,23 +296,120 @@ static void drawCenteredText(const char* txt, const GFXfont* font, int16_t areaX
 // Render functions read from caller-supplied snapshot buffers, never the live
 // g_nick / g_label / g_numPilots — so updates from the main thread cannot tear
 // the picture mid-render.
+
+// The start picture: title, build target and firmware version below each other, with
+// a rule between them. The names are of different length and the panels of different
+// size, so the fonts are the largest ones with which everything fits. A name goes on
+// in the next line only if it is too wide even in the smallest font.
+struct StartFonts { const GFXfont* title; const GFXfont* data; };
+static const StartFonts START_FONTS[] = {
+  { &FreeSansBold18pt7b, &FreeSansBold12pt7b },
+  { &FreeSansBold12pt7b, &FreeSansBold12pt7b },
+  { &FreeSansBold12pt7b, &FreeSansBold9pt7b },
+  { &FreeSansBold9pt7b,  &FreeSansBold9pt7b },
+};
+
+// How many letters of the text go into one line. Ends behind "_", "-" or a space if
+// not everything fits.
+static size_t lineLength(Adafruit_GFX& gfx, const char* text, uint16_t width)
+{
+  char line[64];
+  size_t fits = 1, nice = 0;
+  for (size_t n = 1; n < sizeof(line) && text[n - 1]; n++)
+  {
+    int16_t tbx, tby;
+    uint16_t tbw, tbh;
+    safeCopyTrunc(text, line, n + 1);
+    gfx.getTextBounds(line, 0, 0, &tbx, &tby, &tbw, &tbh);
+    if (tbw > width) break;
+    fits = n;
+    if (!text[n] || strchr("_- ", text[n - 1])) nice = n;
+  }
+  return nice ? nice : fits;
+}
+
+// Draws a text centred from `top` on, in as many lines as it needs, or only counts them.
+static uint8_t startField(Adafruit_GFX& gfx, const char* text, const GFXfont* font, int16_t top,
+                          uint16_t width, uint16_t* lineHeight, bool draw)
+{
+  int16_t tbx, tby, ascent;
+  uint16_t tbw, tbh;
+  gfx.setFont(font);
+  gfx.getTextBounds("Ag_", 0, 0, &tbx, &ascent, &tbw, lineHeight);
+  *lineHeight += 3;
+
+  uint8_t lines = 0;
+  while (*text)
+  {
+    char line[64];
+    const size_t n = lineLength(gfx, text, width);
+    if (draw)
+    {
+      safeCopyTrunc(text, line, n + 1);
+      gfx.getTextBounds(line, 0, 0, &tbx, &tby, &tbw, &tbh);
+      gfx.setCursor((gfx.width() - (int16_t)tbw) / 2 - tbx, top + lines * *lineHeight - ascent);
+      gfx.print(line);
+    }
+    text += n;
+    lines++;
+  }
+  return lines;
+}
+
+static void drawStartPicture(Adafruit_GFX& gfx, const char* release, const char* version)
+{
+  const uint16_t W = gfx.width();
+  const uint16_t H = gfx.height();
+  const uint16_t margin = 6, minGap = 6;
+  char firmware[48];
+  snprintf(firmware, sizeof(firmware), "Firmware %s", version);
+  const char* const fields[] = { "RaceLink Startblock", release, firmware };
+
+  gfx.setTextColor(GxEPD_BLACK);
+  gfx.setTextWrap(false); // the library would go on at the left edge
+
+  // First without a line break, then with one.
+  const StartFonts* fonts = nullptr;
+  uint16_t used = 0;
+  for (uint8_t pass = 0; pass < 2 && !fonts; pass++)
+  {
+    for (const StartFonts& one : START_FONTS)
+    {
+      uint8_t lines = 0;
+      used = 0;
+      for (uint8_t i = 0; i < 3; i++)
+      {
+        uint16_t height;
+        const uint8_t n = startField(gfx, fields[i], i ? one.data : one.title, 0, W - 2 * margin, &height, false);
+        lines += n;
+        used += n * height;
+      }
+      if ((pass || lines == 3) && used + 4 * minGap <= H) { fonts = &one; break; }
+    }
+  }
+  if (!fonts) fonts = &START_FONTS[3];
+
+  const uint16_t gap = H > used ? (H - used) / 4 : 0;
+  int16_t y = gap;
+  for (uint8_t i = 0; i < 3; i++)
+  {
+    uint16_t height;
+    if (i) gfx.fillRect(margin, y - gap / 2 - 1, W - 2 * margin, 2, GxEPD_BLACK);
+    y += startField(gfx, fields[i], i ? fonts->data : fonts->title, y, W - 2 * margin, &height, true) * height + gap;
+  }
+  gfx.setTextWrap(true);
+}
+
 static void renderStartScreen()
 {
   display->setRotation(1); // landscape
-  const uint16_t W = display->width();
-  const uint16_t H = display->height();
-
   display->setFullWindow();
   display->firstPage();
   do
   {
     display->fillScreen(GxEPD_WHITE);
 
-    drawCenteredText("RaceLink Startblock", pickFontFit("RaceLink Startblock", W - 8, 30),
-                     0, 0, W, H / 2, GxEPD_BLACK);
-
-    drawCenteredText(WLED_RELEASE_NAME, pickFontFit(WLED_RELEASE_NAME, W - 8, (H / 3) - 4),
-                     0, H / 2, W, H / 2, GxEPD_BLACK);
+    drawStartPicture(*display, WLED_RELEASE_NAME, RACELINK_VERSION);
   }
   while (display->nextPage());
 }

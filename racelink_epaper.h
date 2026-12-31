@@ -15,7 +15,8 @@
   Public API:
     - bool epaperInit(display, mosi, sck, miso, cs, dc, rst, busy);
         Takes the memory for the picture, starts the worker task and has it show
-        the boot screen ("RaceLink Startblock" + WLED_RELEASE_NAME). Returns
+        the start picture ("RaceLink Startblock", WLED_RELEASE_NAME and the firmware
+        version). Returns
         immediately; false if there is not enough memory.
 
         display: which panel is connected. A board with a built-in one ignores it.
