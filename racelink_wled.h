@@ -14,6 +14,7 @@
 #include "racelink_indicators.h"
 #include "racelink_track_fx.h"
 #include "racelink_fade.h"
+#include "racelink_clock.h"
 //#include "racelink_proto.h"
 
 // ===================== RaceLink / RadioLib =====================
@@ -502,15 +503,14 @@ private:
   AdvancedFields pendingDeferredFields{};
   uint16_t       pendingDeferredOffsetMs = 0;   // captured pending.offsetMs; consumed by serviceDeferredApply
 
-  // ===== Persistent per-device phase offset =====
-  // Subtracted from strip.timebase after every SYNC so cyclic effects
-  // (Breathe, Pacifica, anything using strip.now directly in a sin/beat
-  // wave) maintain a stable phase difference vs other groups. Without
-  // this, SYNC re-aligns strip.timebase identically on every device and
-  // direct-time-based effects phase-lock — even when start times were
-  // staggered via offset mode. Updated whenever an effect is applied via
-  // the offset-mode path; reset to 0 when a non-offset effect is applied.
-  int32_t activePhaseOffsetMs = 0;
+  // ===== Effect clock =====
+  // The time of the master, and with it strip.timebase. It also holds the
+  // persistent per-device phase offset, which keeps cyclic effects (Breathe,
+  // Pacifica, anything using strip.now directly in a sin/beat wave) at a stable
+  // phase difference vs other groups. The offset is updated whenever an effect
+  // is applied via the offset-mode path and reset to 0 by a non-offset effect.
+  RaceLinkClock::EffectClock effectClock{RACELINK_SYNC_HARD_RESYNC_MS, RACELINK_SYNC_MAX_STEP_MS};
+  uint32_t lastSyncLocalMs = 0;  // local millis() when last SYNC was processed (info page)
 
   // ===== Offset acceptance gate + formula =====
   // The device runs in one of two states gating which OPC_CONTROL/OPC_PRESET
@@ -543,12 +543,6 @@ private:
   OffsetConfig active;
   OffsetConfig pendingChange;
   bool         pendingChangeValid = false;
-
-  // last received SYNC phase (for unwrap/filter)
-  bool     haveSync = false;
-  uint32_t masterEpochAbsMs = 0; // unwrapped master timestamp in ms (32-bit, derived from 24-bit ts24)
-  uint32_t lastSyncLocalMs = 0;  // local millis() when last SYNC was processed
-  int32_t  lastSyncTbErrMs = 0;  // last timebase error (desiredTb - strip.timebase) in ms (debug)
 
   // Master filter options
   bool macFilterEnabled = true;   // default: ON
@@ -859,9 +853,9 @@ private:
   // would race the scene packet against the single-slot TX queue).
   // Also applies the scene locally on this device.
   void headlessBroadcastCurrentScene();
-  // Build and broadcast a 4B-form OPC_SYNC (autosync, no flags byte) carrying
-  // the master's local millis() timestamp and current brightness. Drives the
-  // slaves' strip.timebase and refreshes their masterContactedRecently() gate.
+  // Build and broadcast an OPC_SYNC (autosync, fires nothing) carrying the
+  // master's complete local millis(). Drives the slaves' strip.timebase and
+  // refreshes their masterContactedRecently() gate.
   void headlessBroadcastSync(uint32_t now);
   // Headless master receives IDENTIFY_REPLY from a node: pair into the
   // next free group. Idempotent paths: (a) node already advertises a non-
@@ -989,11 +983,11 @@ private:
   void handlePreset(const RaceLinkProto::P_Preset& p);
 
   // SYNC handler. ``syncFlags`` is the fifth body byte (or 0 when the
-  // packet is the legacy 4 B form). Bit 0 = SYNC_FLAG_TRIGGER_ARMED:
+  // packet is the 4 B form of a gateway up to 1.0). SYNC_FLAG_TRIGGER_ARMED:
   // when clear, only the timebase is adjusted; when set, any pending
-  // arm-on-sync state materialises. See the P_Sync comment in
-  // racelink_proto.h for the wire-format contract.
-  void handleSync(uint32_t ts24, uint8_t syncFlags);
+  // arm-on-sync state materialises. SYNC_FLAG_TURNS: ``turns`` is valid. See
+  // the P_Sync comment in racelink_proto.h for the wire-format contract.
+  void handleSync(uint32_t ts24, uint8_t turns, uint8_t syncFlags);
 
   // OFFSET handler (OPC_OFFSET, variable-length 2..7 B). Parses the body
   // (mode discriminator + mode-specific payload) and writes the result
@@ -1021,15 +1015,12 @@ private:
   // Per-loop tick that fires a deferred apply once its deadline elapses.
   void serviceDeferredApply();
 
-  // Subtracts activePhaseOffsetMs from strip.timebase. ONLY for use right
-  // after a HARD reset of strip.timebase (= desiredTb), where no offset
-  // has yet been baked in. Soft-sync converges naturally and must NOT
-  // call this (would double-subtract).
-  void applyPhaseOffsetAfterHardSync();
+  // Sets strip.timebase to the time of effectClock and restarts the effects if
+  // that is a step back in time.
+  void applyEffectClock();
 
-  // Switches activePhaseOffsetMs to ``newOffsetMs`` and adjusts
-  // strip.timebase by the delta so the device's effective phase offset
-  // transitions cleanly without waiting for a SYNC. Used by apply paths
+  // Switches the phase offset of effectClock to ``newOffsetMs`` and moves
+  // strip.timebase with it, without waiting for a SYNC. Used by apply paths
   // (immediate, inline-on-sync, deferred-apply).
   void setActivePhaseOffsetMs(int32_t newOffsetMs);
 

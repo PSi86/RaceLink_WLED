@@ -613,11 +613,21 @@ void UsermodRaceLink::addToJsonInfo(JsonObject& root) {
       strncpy(ebuf, "n/a", sizeof(ebuf));
       ebuf[sizeof(ebuf) - 1] = 0;
     } else {
-      snprintf(ebuf, sizeof(ebuf), "%ldms", (long)lastSyncTbErrMs);
+      snprintf(ebuf, sizeof(ebuf), "%ldms", (long)effectClock.lastErrorMs());
     }
 
     JsonArray row = user.createNestedArray(F("TB Err (last)"));
     row.add(ebuf);
+  }
+
+  // The time the effects go by. Nodes in the same network and with the same
+  // offset show the same value at the same moment.
+  {
+    const uint32_t fxMs = (uint32_t)(millis() + strip.timebase);
+    char cbuf[20];
+    snprintf(cbuf, sizeof(cbuf), "%lu.%03lus", (unsigned long)(fxMs / 1000), (unsigned long)(fxMs % 1000));
+    JsonArray row = user.createNestedArray(F("Effect Clock"));
+    row.add(cbuf);
   }
 
   // Preset / pending CONTROL info
@@ -1030,6 +1040,10 @@ bool UsermodRaceLink::readFromConfig(JsonObject& root) {
 }
 
 void UsermodRaceLink::onStateChange(uint8_t mode) {
+  // stateUpdated() has just restarted WLED's effect clock if the strip was dark.
+  // This node would then run apart from the others until the next SYNC.
+  if (effectClock.known()) strip.timebase = effectClock.timebase();
+
   // Mirror current runtime state for STATUS replies / UI. Picks up changes
   // from the WLED web UI, JSON API, presets being loaded externally, etc.
   current.brightness = bri;
@@ -2229,17 +2243,16 @@ void UsermodRaceLink::handlePacket(const uint8_t* buf, size_t len) {
 
     case OPC_SYNC: { // SYNC pulse (global, variable 4..5 B body)
       // RULES has req_len=0 for OPC_SYNC; validate length inline.
-      // 4 B = legacy clock-tick (no flags), 5 B = trailing flags byte.
-      // Bit 0 of flags (SYNC_FLAG_TRIGGER_ARMED) gates pending arm-on-sync
-      // materialisation; without it, only the timebase is adjusted.
+      // 4 B = from a gateway up to 1.0 (no flags), 5 B = trailing flags byte.
+      // SYNC_FLAG_TRIGGER_ARMED gates pending arm-on-sync materialisation;
+      // without it, only the timebase is adjusted.
       if (bodyLen < 4 || bodyLen > 5) break;
       const uint8_t* body = buf + sizeof(Header7);
       const uint32_t ts24 = ((uint32_t)body[0])
                           | ((uint32_t)body[1] << 8)
                           | ((uint32_t)body[2] << 16);
-      // body[3] was a brightness, see P_Sync in racelink_proto.h
       const uint8_t syncFlags  = (bodyLen >= 5) ? body[4] : 0;
-      handleSync(ts24, syncFlags);
+      handleSync(ts24, body[3], syncFlags);  // body[3] only counts with SYNC_FLAG_TURNS
       acted = true;
       //DEBUG_PRINTLN(F("[RaceLink] SYNC -> processed"));
     } break;
@@ -3161,26 +3174,30 @@ void UsermodRaceLink::serviceDeferredApply() {
   pendingDeferred = false;
 }
 
-// ========= Phase-offset re-assert (after HARD sync only) =========
-// strip.timebase has just been written to the master-aligned desiredTb
-// (no offset baked in). Subtract activePhaseOffsetMs so this device's
-// strip.now runs that many ms behind master. SOFT sync does NOT call
-// this — it converges naturally because err is computed against the
-// logical timebase (strip.timebase + activePhaseOffsetMs).
-void UsermodRaceLink::applyPhaseOffsetAfterHardSync() {
-  strip.timebase = (uint32_t)((int32_t)strip.timebase - activePhaseOffsetMs);
+// ========= Effect clock =========
+// strip.timebase gets its value from effectClock (racelink_clock.h) here, in
+// onStateChange() and in setActivePhaseOffsetMs(), nowhere else.
+void UsermodRaceLink::applyEffectClock() {
+  const uint32_t tb   = effectClock.timebase();
+  const int32_t  step = (int32_t)(tb - (uint32_t)strip.timebase);
+  strip.timebase = tb;
+  // Back in time, after a restart of the gateway for example. Some effects
+  // (Android, Scanner, PacMan, ...) have stored a time in the future and would
+  // stand still until it comes.
+  if (step < -(int32_t)RACELINK_SYNC_HARD_RESYNC_MS) {
+    for (unsigned i = 0; i < strip.getSegmentsNum(); i++) strip.getSegment(i).markForReset();
+  }
 }
 
 // ========= Switch active phase offset =========
-// Transitions activePhaseOffsetMs from its current value to ``newOffsetMs``,
-// adjusting strip.timebase by the delta so the device's effective phase
-// shift updates immediately (no need to wait for the next SYNC). Used by
-// apply paths to switch into / out of offset mode and to update the offset
-// when a new effect arrives with a different per-group value.
+// Moves this device's effects to ``newOffsetMs`` behind the master, at once and
+// not only with the next SYNC. Used by the apply paths to switch into and out
+// of offset mode and when a new effect comes with another per-group value.
 void UsermodRaceLink::setActivePhaseOffsetMs(int32_t newOffsetMs) {
-  const int32_t delta = activePhaseOffsetMs - newOffsetMs;
-  strip.timebase = (uint32_t)((int32_t)strip.timebase + delta);
-  activePhaseOffsetMs = newOffsetMs;
+  const int32_t delta = effectClock.offset() - newOffsetMs;
+  effectClock.setOffset(newOffsetMs);
+  if (effectClock.known()) strip.timebase = effectClock.timebase();
+  else                     strip.timebase = (uint32_t)((int32_t)strip.timebase + delta);
 }
 
 void UsermodRaceLink::mergeFieldsIntoSnapshot(const AdvancedFields& f) {
@@ -3208,65 +3225,19 @@ void UsermodRaceLink::mergeFieldsIntoSnapshot(const AdvancedFields& f) {
 }
 
 // ========= SYNC handler (global, irregular arrival OK) =========
-// ``syncFlags`` carries SYNC_FLAG_* bits from the 5 B SYNC form (or 0 for
-// the legacy 4 B form). Timebase unwrap + correction is unconditional;
-// pending arm-on-sync materialisation is gated on SYNC_FLAG_TRIGGER_ARMED
-// so an autosync pulse cannot fire armed effects ahead of the scene
-// runner's deliberate sync.
-void UsermodRaceLink::handleSync(uint32_t ts24, uint8_t syncFlags) {
-  using namespace RaceLinkProto;  // for SYNC_FLAG_TRIGGER_ARMED
+// ``turns`` counts only with SYNC_FLAG_TURNS. ``syncFlags`` is 0 for the 4 B
+// form of a gateway up to 1.0. The clock is set by every SYNC; pending
+// arm-on-sync materialisation is gated on SYNC_FLAG_TRIGGER_ARMED so an
+// autosync pulse cannot fire armed effects ahead of the scene runner's
+// deliberate sync.
+void UsermodRaceLink::handleSync(uint32_t ts24, uint8_t turns, uint8_t syncFlags) {
+  using namespace RaceLinkProto;  // for SYNC_FLAG_*
   const bool fireArmed = (syncFlags & SYNC_FLAG_TRIGGER_ARMED) != 0;
   const uint32_t nowMs = millis();
 
-// ---- unwrap 24-bit master timestamp (ms) to monotonic 32-bit ----
-uint32_t masterAbsMs = 0;
-if (!haveSync) {
-  haveSync = true;
-  masterAbsMs = (ts24 & 0x00FFFFFFUL);
-} else {
-  // Predict master time based on local elapsed time since last SYNC.
-  const uint32_t pred = masterEpochAbsMs + (uint32_t)(nowMs - lastSyncLocalMs);
-
-  // Place incoming 24-bit timestamp into the predicted 32-bit window.
-  uint32_t cand = (pred & 0xFF000000UL) | (ts24 & 0x00FFFFFFUL);
-
-  // Choose nearest wrap (half-range = 2^23 ms ≈ 2.33h).
-  if (cand + 0x00800000UL < pred) cand += 0x01000000UL;
-  else if (cand > pred + 0x00800000UL) cand -= 0x01000000UL;
-
-  masterAbsMs = cand;
-}
-
-masterEpochAbsMs = masterAbsMs;
-lastSyncLocalMs = nowMs;
-
-  // ---- compute desired WLED timebase (wrap-safe) ----
-  const uint32_t desiredTb = (uint32_t)(masterEpochAbsMs - nowMs);
-
-  // Drift correction is computed against the LOGICAL (master-aligned)
-  // timebase = strip.timebase + activePhaseOffsetMs. Without this, a
-  // non-zero activePhaseOffsetMs would always look like err ==
-  // activePhaseOffsetMs and trigger endless hard-resyncs.
-  const uint32_t logicalTb = (uint32_t)((int32_t)strip.timebase + activePhaseOffsetMs);
-  const int32_t err = (int32_t)(desiredTb - logicalTb);
-  lastSyncTbErrMs = err; // debug/info
-  const uint32_t aerr = (err < 0) ? (uint32_t)(-err) : (uint32_t)err;
-
-  const bool hard = pending.valid || (aerr > (uint32_t)RACELINK_SYNC_HARD_RESYNC_MS);
-  if (hard) {
-    // Hard reset to master-aligned timebase, then re-bake the per-device
-    // phase offset (so cyclic effects keep their phase relative to other
-    // groups). Soft sync below does NOT need this — its step is computed
-    // against logicalTb, so strip.timebase converges to desiredTb -
-    // activePhaseOffsetMs naturally.
-    strip.timebase = desiredTb;
-    applyPhaseOffsetAfterHardSync();
-  } else {
-    int32_t step = err;
-    if (step > (int32_t)RACELINK_SYNC_MAX_STEP_MS) step = (int32_t)RACELINK_SYNC_MAX_STEP_MS;
-    if (step < -(int32_t)RACELINK_SYNC_MAX_STEP_MS) step = -(int32_t)RACELINK_SYNC_MAX_STEP_MS;
-    strip.timebase = (uint32_t)((int32_t)strip.timebase + step);
-  }
+  effectClock.onSync(ts24, (syncFlags & SYNC_FLAG_TURNS) != 0, turns, /*atOnce=*/pending.valid, nowMs);
+  lastSyncLocalMs = nowMs;
+  applyEffectClock();
 
   // ---- apply pending CONTROL on first TRIGGER SYNC after it was armed ----
   // Gate on SYNC_FLAG_TRIGGER_ARMED: only the deliberate fire from the host
@@ -3291,8 +3262,8 @@ lastSyncLocalMs = nowMs;
       current.brightness = bri;
 
       // Group with offset 0 (or no offset mode) → transition to a 0 offset.
-      // Adjusts strip.timebase by the delta so the running effect's phase
-      // is correct immediately, without waiting for the next SYNC.
+      // The running effect's phase is correct immediately, without waiting for
+      // the next SYNC.
       setActivePhaseOffsetMs(0);
 
       pending.valid = false;
@@ -3388,7 +3359,7 @@ void UsermodRaceLink::tryStartHeadless() {
 void UsermodRaceLink::serviceHeadless(uint32_t now) {
   if (!headless.active) return;
 
-  // SYNC keepalive. 4B autosync (timebase + bri) every
+  // SYNC keepalive. Clock only (nothing armed fires) every
   // HEADLESS_SYNC_KEEPALIVE_MS so paired slaves' masterContactedRecently()
   // stays true AND their strip.timebase stays anchored to the master
   // clock — cyclic effects like Breathe then hold phase across the fleet.
@@ -3438,13 +3409,11 @@ void UsermodRaceLink::enterHeadlessMode() {
   DEBUG_PRINTF_P(PSTR("[RaceLink] Headless: ACTIVE (counter=%u, scene=%u)\n"),
                  (unsigned)overrides.headlessGroupCounter,
                  (unsigned)overrides.headlessCurrentScene);
-  // Master self-sync before the first broadcast: applyLocalScene() (invoked
-  // from headlessBroadcastCurrentScene below) re-applies setActivePhaseOffsetMs
-  // delta-based against the existing strip.timebase. Without resetting the
-  // invariant first, perturbations accumulated since the last reboot persist
-  // through the new headless session. See headlessBroadcastSync() for the
-  // permanent per-keepalive re-anchor.
-  strip.timebase = (uint32_t)(-(int32_t)activePhaseOffsetMs);
+  // From here on this node is the clock, for itself and for its slaves. Before
+  // the first broadcast, because applyLocalScene() (invoked from
+  // headlessBroadcastCurrentScene below) already goes by it.
+  effectClock.followSelf();
+  applyEffectClock();
 
   bool sceneRestored = false;
   if (overrides.headlessCurrentScene != 0xFF) {
@@ -3562,25 +3531,26 @@ void UsermodRaceLink::headlessBroadcastSync(uint32_t now) {
   using namespace RaceLinkProto;
   if (!radioReady || !rl.macReadOK) return;
 
-  // 4B autosync form (no flags byte) — timebase-only, never fires armed
-  // effects. Mirrors the Gateway's idle-period autosync behavior so slaves
+  // Clock only, never fires armed effects. Mirrors the Gateway's idle-period
+  // autosync behavior so slaves
   // can adjust strip.timebase against the master clock and keep their
   // masterContactedRecently() gate closed without needing the heavier
   // scene re-broadcast as a keepalive proxy.
   static const uint8_t bcast[3] = { 0xFF, 0xFF, 0xFF };
   uint8_t out[16];
   uint8_t n = build_empty(out, rl.myLast3, bcast, make_type(DIR_M2N, OPC_SYNC));
-  const uint32_t ts24 = now & 0x00FFFFFFu;
-  out[n++] = (uint8_t)(ts24 & 0xFF);
-  out[n++] = (uint8_t)((ts24 >> 8) & 0xFF);
-  out[n++] = (uint8_t)((ts24 >> 16) & 0xFF);
-  out[n++] = bri;  // ignored since protocol 2.2, see P_Sync; the 4 B form needs the byte
+  // P_Sync: 24 bits of the clock, how often they have started again, flags
+  out[n++] = (uint8_t)(now & 0xFF);
+  out[n++] = (uint8_t)((now >> 8) & 0xFF);
+  out[n++] = (uint8_t)((now >> 16) & 0xFF);
+  out[n++] = (uint8_t)(now >> 24);
+  out[n++] = SYNC_FLAG_TURNS;
 
   // SYNC bypasses LBT via scheduleSend's jitterMaxMs=0 universal-bypass
   // branch (see racelink_transport_core.h scheduleSend doc). The precision
   // of the ts24 timestamp dominates the slaves' drift-correction quality
   // and the default LBT 50..300 ms random jitter between our millis()
-  // sample and the actual TX would inflate slaves' lastSyncTbErrMs from
+  // sample and the actual TX would inflate the slaves' error ("TB Err") from
   // ~15 ms (Gateway baseline) to ~250 ms. SYNC is broadcast-only and
   // low-frequency (30 s keepalive + on-demand), so the collision-avoidance
   // trade-off is acceptable. Headless-master pairing indicator stays off
@@ -3589,14 +3559,8 @@ void UsermodRaceLink::headlessBroadcastSync(uint32_t now) {
   if (!RaceLinkTransport::scheduleSend(rl, out, n, /*jitterMaxMs=*/0)) return;
   headless.lastBroadcastAtMs = now;
 
-  // Master self-sync: mirror what slaves run in handleSync() for M=S (master
-  // is its own clock). Slaves do strip.timebase = (M - S) - activePhaseOffsetMs;
-  // with M=S that collapses to strip.timebase = -activePhaseOffsetMs. Without
-  // this, the master's strip.timebase keeps whatever value the last
-  // setActivePhaseOffsetMs() delta-adjustment left behind — a one-time
-  // perturbation by WLED-internal effect transitions / setMode resets stays
-  // uncorrected and the master drifts away from the slave fleet over time.
-  strip.timebase = (uint32_t)(-(int32_t)activePhaseOffsetMs);
+  effectClock.followSelf();
+  applyEffectClock();
 }
 
 // ========= Headless persistence pump =========
