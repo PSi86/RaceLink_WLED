@@ -15,6 +15,7 @@
 #include "racelink_track_fx.h"
 #include "racelink_fade.h"
 #include "racelink_clock.h"
+#include "racelink_offset.h"
 //#include "racelink_proto.h"
 
 // ===================== RaceLink / RadioLib =====================
@@ -138,7 +139,7 @@ using GateCore = DeviceState;  // alias kept for existing call sites
 //   groupId    : group selector
 //   flags      : mostly IGNORED by WLED (still on the wire for host compatibility).
 //                Flags are processed only from OPC_CONTROL — single writer rule.
-//                Exceptions: OFFSET_MODE (acceptance gate) and KEEP_DIMMING.
+//                Exceptions: OFFSET_MODE (racelink_offset.h) and KEEP_DIMMING.
 //                Consequence: PRESET cannot be armed and cannot drive
 //                FORCE_TT0 / FORCE_REAPPLY. Use OPC_CONTROL for those.
 //   presetId   : presetId (1..250) — applied immediately on receipt.
@@ -478,9 +479,8 @@ private:
   //   armed == (pending.valid && (current.flags & RACELINK_FLAG_ARM_ON_SYNC))
   // Cleared by either: SYNC firing (apply + valid=false) or the next CONTROL
   // arriving with ARM_ON_SYNC=0 (immediate-apply branch sets valid=false).
-  // When the arming CONTROL has OFFSET_MODE set, ``pending.offsetMs`` is
-  // snapshotted from the active offset value at arm time so a later
-  // OPC_OFFSET cannot retroactively shift this queued effect.
+  // ``pending.offsetMs`` is the offset the colour got when it arrived. It keeps
+  // it: a later OPC_OFFSET is for the colours after it.
   // ``pending.flags`` keeps the flags of the arming message itself:
   // current.flags follows the node's state in the meantime, and a node that is
   // dark while something changes would otherwise lose its POWER_ON.
@@ -512,37 +512,11 @@ private:
   RaceLinkClock::EffectClock effectClock{RACELINK_SYNC_HARD_RESYNC_MS, RACELINK_SYNC_MAX_STEP_MS};
   uint32_t lastSyncLocalMs = 0;  // local millis() when last SYNC was processed (info page)
 
-  // ===== Offset acceptance gate + formula =====
-  // The device runs in one of two states gating which OPC_CONTROL/OPC_PRESET
-  // packets it accepts:
-  //   * mode == NONE  — accept only packets with OFFSET_MODE flag = 0
-  //   * mode != NONE  — accept only packets with OFFSET_MODE flag = 1
-  //
-  // OPC_OFFSET writes the requested formula into ``pendingChange``. The
-  // pending change materialises into ``active`` at the next OPC_CONTROL /
-  // OPC_PRESET that is accepted under the *effective* config (= pending if
-  // valid, else active). For arm-on-sync packets, materialisation defers
-  // to the SYNC that fires the queued effect — the runner exploits this
-  // to send one broadcast OPC_CONTROL to all groups while only the
-  // offset-configured ones accept it.
-  //
-  // ``computeOffsetMs`` evaluates the stored formula against this device's
-  // current.groupId; the result is snapshotted into ``pending.offsetMs``
-  // at arm time (handleControl) so a later OPC_OFFSET cannot retroactively
-  // shift an already-armed effect. The Python mirror lives in
-  // ``racelink/domain/offset_formula.py`` and the contract is locked down
-  // by tests there.
-  struct OffsetConfig {
-    uint8_t  mode        = RaceLinkProto::OFFSET_MODE_NONE;  // OffsetMode
-    int16_t  base_ms     = 0;
-    int16_t  step_ms     = 0;
-    uint8_t  center      = 0;     // VSHAPE
-    uint8_t  cycle       = 1;     // MODULO (1..255; 0 treated as 1)
-    uint16_t explicit_ms = 0;     // EXPLICIT
-  };
-  OffsetConfig active;
-  OffsetConfig pendingChange;
-  bool         pendingChangeValid = false;
+  // ===== Offset mode =====
+  // The one setting of this node, see racelink_offset.h for the rules. What is
+  // shown or waits for a SYNC has its own offset (effectClock, pending,
+  // pendingDeferredOffsetMs).
+  RaceLinkOffset::Setting offsetSetting;
 
   // Master filter options
   bool macFilterEnabled = true;   // default: ON
@@ -988,29 +962,6 @@ private:
   // arm-on-sync state materialises. SYNC_FLAG_TURNS: ``turns`` is valid. See
   // the P_Sync comment in racelink_proto.h for the wire-format contract.
   void handleSync(uint32_t ts24, uint8_t turns, uint8_t syncFlags);
-
-  // OFFSET handler (OPC_OFFSET, variable-length 2..7 B). Parses the body
-  // (mode discriminator + mode-specific payload) and writes the result
-  // into ``pendingChange``. Filters by groupId: only applies if
-  // body.groupId == 255 or matches our own. Returns false on malformed
-  // bodies (mode unknown / payload short).
-  bool handleOffset(const uint8_t* body, uint8_t bodyLen);
-
-  // Acceptance gate for OPC_CONTROL / OPC_PRESET. Returns true when the
-  // packet's OFFSET_MODE flag matches whether the *effective* config has
-  // mode != NONE (pendingChange if valid, else active). Caller drops the
-  // packet on false.
-  bool offsetGateAccepts(uint8_t packetFlags) const;
-
-  // Materialise pendingChange into ``active``. Called immediately on
-  // accepted, non-armed OPC_CONTROL/OPC_PRESET; deferred to the SYNC
-  // handler when the accepted packet had ARM_ON_SYNC set.
-  void materialisePendingChange();
-
-  // Evaluate the supplied OffsetConfig against this device's groupId,
-  // clamped to [0, 65535]. Used at arm time to snapshot the per-effect
-  // offset so a later OPC_OFFSET cannot shift an already-armed effect.
-  uint16_t computeOffsetMs(const OffsetConfig& cfg) const;
 
   // Per-loop tick that fires a deferred apply once its deadline elapses.
   void serviceDeferredApply();
